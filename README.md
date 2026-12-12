@@ -22,12 +22,14 @@ sh publisher/nixdeploy-publication.test.sh
 bash fleet-wait/fleet-wait.test.sh
 ```
 
+Build: `cargo build --release --locked`. Run: `nixdeploy --help` lists the subcommands; `publisher/` and `fleet-wait/` are run as they are (their settings are listed in their own READMEs).
+
 The crate's tests start no external tool: the store, the substituter and the clock are fakes. The publisher tests need
 `python3` and `jq`, the wait tool's test `git`.
 
 ## Releases
 
-A release carries, with a `SHA256SUMS` file, on the forge's release page:
+A release is cut by dispatching the release workflow (`.forgejo/workflows/release.yml`) on `main`. It carries, with a `SHA256SUMS` file, on the forge's release page:
 
 | Asset | What |
 |---|---|
@@ -37,7 +39,7 @@ A release carries, with a `SHA256SUMS` file, on the forge's release page:
 | `fleet-wait-v<version>` | the wait tool |
 
 The receiver starts `nix`, `nix-store` and the activation commands of the machine by name or by configured path. A release
-is built from the tagged commit by `.ci/release-build.sh`, only when one is dispatched.
+is built from the tagged commit by `.ci/release-build.sh`, only when one is dispatched. A deployment consumes a release by pinning its version and the checksum from `SHA256SUMS`; the deployer repository `nixdeploy` fetches the files and verifies them. The changes of each release are in [CHANGELOG.md](CHANGELOG.md).
 
 ## The publisher as a subcommand (not done)
 
