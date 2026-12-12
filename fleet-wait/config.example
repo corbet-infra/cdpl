@@ -1,0 +1,8 @@
+# fleet-wait settings (invented example values; sourced by bash)
+FLEET_REPO=$HOME/src/example-infra
+FLEET_FORGE_API=https://forge.example.org/api/v1/repos/example/infra
+FLEET_FORGE_TOKEN_CMD='cat "$HOME/.config/fleet-wait/token"'
+FLEET_PUBLISHED_URL=https://rollout.example.org/nixdeploy/stable.json
+FLEET_HOST_hub=alice@hub.example.org
+FLEET_TRAIN_HOSTS="alice@node0.example.org alice@node1.example.org alice@node2.example.org"
+FLEET_LOCK_ROOT=$HOME/.local/state/fleet-locks

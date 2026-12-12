@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# fleet-wait: read-only wait-for-fact tool for the workers of a deployment. See README.md.
+# Every fact of the fleet (repository, forge, hosts, addresses) is a setting: environment variables, or the
+# config file named by FLEET_WAIT_CONFIG (default ${XDG_CONFIG_HOME:-~/.config}/fleet-wait/config, sourced by bash).
+set -u
+conf=${FLEET_WAIT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet-wait/config}
+# shellcheck source=/dev/null
+[ -f "$conf" ] && . "$conf"
+REPO=${FLEET_REPO:-}
+API=${FLEET_FORGE_API:-}                       # e.g. https://forge.example.org/api/v1/repos/<owner>/<repo>
+PUBLISHED_URL=${FLEET_PUBLISHED_URL:-}         # the signed release pointer, e.g. https://rollout.example.org/nixdeploy/stable.json
+STATE_DIR=${FLEET_STATE_DIR:-/var/lib/nixdeploy}
+LOCK_ROOT=${FLEET_LOCK_ROOT:-}
+TRAIN_HOSTS=${FLEET_TRAIN_HOSTS:-}             # ssh destinations, space separated
+GATE_CONTEXT=${FLEET_GATE_CONTEXT:-ci / ci-verdict (push)}
+CI_WORKFLOW=${FLEET_CI_WORKFLOW:-ci.yml}
+POLL=${FLEET_POLL:-45}
+TIMEOUT=${FLEET_TIMEOUT:-7200}
+die() { echo "fleet-wait: $*" >&2; exit 2; }
+
+usage() { cat >&2 <<U
+usage: fleet-wait [--timeout SEC] <cmd>   (default timeout ${TIMEOUT}s; exit 0 ok, 1 timeout/failure, 2 usage)
+  landed <sha>             <sha> (the tip you queue-pushed) is part of main; fails at once when the queue rejected it (queue-rejected/**)
+  converged <host> <sha>   the converged revision of <host> (setting FLEET_HOST_<host>) includes <sha>
+  published <sha>          signed stable.json revision includes <sha>
+  trained <sha>            every host of FLEET_TRAIN_HOSTS records a commit that includes <sha>
+  lock-free <name>         the lock directory FLEET_LOCK_ROOT/<name> is gone
+  gate <sha> [context]     forge status is success (default "$GATE_CONTEXT")
+  ci                       one-shot $CI_WORKFLOW queue health
+  ci-green [--after <sha>] a $CI_WORKFLOW run succeeded on a commit containing <sha>
+  status                   one-shot summary
+U
+exit 2; }
+
+[ "${1:-}" = --timeout ] && { TIMEOUT=${2:?}; shift 2; }
+cmd=${1:-}; [ -n "$cmd" ] || usage; shift
+need() { [ -n "${!1:-}" ] || die "setting $1 is empty (environment or $conf)"; }
+
+fullsha() { # refuses short / unknown shas
+  [[ ${1:-} =~ ^[0-9a-f]{40}$ ]] || die "need a full 40-char SHA, got '${1:-}'"
+  git -C "$REPO" fetch -q 2>/dev/null
+  git -C "$REPO" rev-parse --verify -q "$1^{commit}" >/dev/null || die "commit $1 does not exist in $REPO (misquoted?)"
+}
+includes() { git -C "$REPO" fetch -q 2>/dev/null; git -C "$REPO" merge-base --is-ancestor "$1" "$2" 2>/dev/null; }
+host_dest() { # host_dest <name>: the ssh destination of a named host; never a root login
+  local v="FLEET_HOST_$1"; [[ $1 =~ ^[A-Za-z0-9_]+$ ]] || die "bad host name '$1'"
+  [ -n "${!v:-}" ] || die "no setting $v (the ssh destination of host '$1')"
+  dest_ok "${!v}"; printf '%s\n' "${!v}"
+}
+dest_ok() { case $1 in root@*) die "refusing a root login ($1): the converged record is world-readable, read it as an ordinary user";; esac; }
+# The receiver writes converged-<plane>.json mode 0644 in a 0755 directory: an ordinary login reads it.
+rev_of() { dest_ok "$1"; ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$1" "jq -r .sourceRevision $STATE_DIR/converged-nixos.json" 2>/dev/null; }
+pub_json() { curl -q -fsS --max-time 20 "$PUBLISHED_URL" | jq -r .payload | base64 -d; }
+pub_revs() { pub_json | jq -r '[.. | objects | .revision? // empty] | unique[]'; }
+pub_time() { pub_json | jq -r .publishedAt; }
+forge_get() { # forge_get <path+query>: the token goes to curl on stdin, never into argv
+  local tok; tok=$(eval "${FLEET_FORGE_TOKEN_CMD:-:}" 2>/dev/null) || return 1
+  if [ -n "$tok" ]; then
+    printf 'header = "Authorization: token %s"\n' "$tok" | curl -q -K - -fsS --max-time 30 "$API/$1" 2>/dev/null
+  else
+    curl -q -fsS --max-time 30 "$API/$1" 2>/dev/null
+  fi
+}
+status_of() { # prints state of context for sha: success|failure|error|pending|none
+  forge_get "commits/$1/statuses?limit=50" | jq -r --arg c "$2" '[.[]|select(.context==$c)]|(.[0].status // "none")'
+}
+wait_loop() { # wait_loop <check-fn>; check prints line + returns 0 on success, 1 keep waiting, 3 hard fail
+  local end=$(( $(date +%s) + TIMEOUT )) rc
+  while :; do
+    "$@"; rc=$?
+    [ $rc -eq 0 ] && exit 0
+    [ $rc -eq 3 ] && exit 1
+    [ "$(date +%s)" -ge "$end" ] && { echo "fleet-wait: timeout after ${TIMEOUT}s" >&2; exit 1; }
+    sleep "$POLL"
+  done
+}
+c_landed() { # landed when the sha is an ancestor of origin/main; rejected when it is the tip of a queue-rejected ref
+  git -C "$REPO" fetch -q origin 2>/dev/null
+  if git -C "$REPO" merge-base --is-ancestor "$SHA" origin/main 2>/dev/null; then echo "landed: $SHA is part of main"; return 0; fi
+  if git -C "$REPO" for-each-ref --format='%(objectname)' refs/remotes/origin/queue-rejected/ | grep -qx "$SHA"; then
+    echo "REJECTED: $SHA is queue-rejected (see the commit status 'queue' on it)" >&2; return 3
+  fi
+  echo "waiting: $SHA is not on main yet"; return 1
+}
+
+runs() { # runs [QUERY [LIMIT]]: ONE page of runs (newest first, at most LIMIT <= 100, default 50) that match the filter QUERY (workflow_id=, status=), as a slim JSON array.
+  # Never without `page`: Forgejo then answers its WHOLE run table, and a run costs about 13 KB. Ask for what the check
+  # needs (a filter and a small LIMIT).
+  forge_get "actions/runs?${1:+$1&}page=1&limit=${2:-50}" \
+    | jq -c '.workflow_runs[]|{id,wf:.workflow_id,st:.status,sha:.commit_sha,c:.created,a:.started,z:.stopped}' | jq -s .
+}
+ci_report() {
+  local j
+  # the last success, the cancelled runs after it, and what waits: three small filtered pages
+  j=$(jq -s 'add' <(runs "workflow_id=$CI_WORKFLOW&status=success" 1) <(runs "workflow_id=$CI_WORKFLOW&status=cancelled" 30) <(runs "status=waiting" 100)) || { echo "ci: runs API unreadable" >&2; return 1; }
+  jq -r --argjson now "$(date +%s)" --arg wf "$CI_WORKFLOW" '
+    def ts: sub("Z$";"+0000")|strptime("%Y-%m-%dT%H:%M:%S%z")|mktime;
+    [.[]|select(.wf==$wf and .st=="success")] as $okl
+    | ($okl[0]) as $ok
+    | (if $ok then "last \($wf) success: \($ok.sha) \((($ok.z|ts)-($ok.a|ts))|tostring)s at \($ok.z)" else "last \($wf) success: none" end),
+      "\($wf) cancelled since then: \([.[]|select(.wf==$wf and .st=="cancelled" and ($ok==null or .id>$ok.id))]|length)",
+      "waiting per workflow: \([.[]|select(.st=="waiting")]|group_by(.wf)|map("\(.[0].wf)=\(length)")|join(" ")|if .=="" then "none" else . end)",
+      ([.[]|select(.st=="waiting")]|sort_by(.c)|.[0]|if . then "oldest waiting: \(.wf) run \(.id) age \($now-(.c|ts))s" else "oldest waiting: none" end)' <<<"$j"
+}
+c_cigreen() { local j r; j=$(runs "workflow_id=$CI_WORKFLOW&status=success" 10) || return 1
+  for r in $(jq -r '.[]|.sha' <<<"$j"); do
+    if [ -z "${AFTER:-}" ] || includes "$AFTER" "$r"; then echo "ci-green: $CI_WORKFLOW succeeded on $r${AFTER:+ (contains $AFTER)}"; return 0; fi; done; return 1; }
+c_converged() { local r; r=$(rev_of "$DEST"); [[ $r =~ ^[0-9a-f]{40}$ ]] || { echo "$HOSTNAME_ARG rev unreadable" >&2; return 1; }
+  includes "$SHA" "$r" && { echo "converged: $HOSTNAME_ARG runs $r which includes $SHA"; return 0; }; return 1; }
+c_published() { local r; for r in $(pub_revs 2>/dev/null); do
+    [[ $r =~ ^[0-9a-f]{40}$ ]] && includes "$SHA" "$r" && { echo "published: $r includes $SHA"; return 0; }; done; return 1; }
+c_trained() { local d r behind=""
+  for d in $TRAIN_HOSTS; do r=$(rev_of "$d"); [[ $r =~ ^[0-9a-f]{40}$ ]] || { echo "$d record unreadable" >&2; return 1; }
+    includes "$SHA" "$r" || behind="$behind $d"; done
+  [ -z "$behind" ] && { echo "trained: every train host runs a commit that includes $SHA"; return 0; }
+  echo "not yet on$behind" >&2; return 1; }
+c_lock() { [ -d "$LOCK" ] || { echo "lock-free: $LOCK is gone"; return 0; }
+  echo "lock held: $(tr '\n' ' ' < "$LOCK/owner" 2>/dev/null)" >&2; return 1; }
+c_gate() { local s; s=$(status_of "$SHA" "$CTX") || { echo "status query failed" >&2; return 1; }
+  case $s in success) echo "gate: $CTX success on $SHA"; return 0;;
+    failure|error) echo "gate: $CTX is $s on $SHA" >&2; return 3;; esac; return 1; }
+
+case $cmd in
+  landed|published|trained|gate|ci-green|status|converged) need REPO;;
+esac
+case $cmd in
+  landed) fullsha "${1:-}"; SHA=$1; wait_loop c_landed;;
+  converged) [ -n "${1:-}" ] || usage; HOSTNAME_ARG=$1; DEST=$(host_dest "$1") || exit 2; fullsha "${2:-}"; SHA=$2; wait_loop c_converged;;
+  published) need PUBLISHED_URL; fullsha "${1:-}"; SHA=$1; wait_loop c_published;;
+  trained) need TRAIN_HOSTS; fullsha "${1:-}"; SHA=$1; wait_loop c_trained;;
+  lock-free) [[ ${1:-} =~ ^[A-Za-z0-9_.]+$ ]] || usage; need LOCK_ROOT; LOCK=$LOCK_ROOT/$1; wait_loop c_lock;;
+  gate) need API; fullsha "${1:-}"; SHA=$1; CTX=${2:-$GATE_CONTEXT}; wait_loop c_gate;;
+  ci) need API; ci_report;;
+  ci-green) need API; AFTER=; if [ "${1:-}" = --after ]; then fullsha "${2:-}"; AFTER=$2; fi; wait_loop c_cigreen;;
+  status)
+    for v in $(compgen -v FLEET_HOST_); do r=$(rev_of "${!v}"); echo "${v#FLEET_HOST_} converged: ${r:-unreadable}"; done
+    [ -n "$PUBLISHED_URL" ] && echo "published: $(pub_time 2>/dev/null || echo unreadable) revs: $(pub_revs 2>/dev/null | tr '\n' ' ')"
+    [ -n "$TRAIN_HOSTS" ] && echo "train hosts: $(for d in $TRAIN_HOSTS; do printf '%s=%s ' "$d" "$(rev_of "$d" | cut -c1-12)"; done)"
+    if [ -n "$LOCK_ROOT" ]; then for l in "$LOCK_ROOT"/*; do [ -d "$l" ] && echo "lock ${l##*/}: HELD $(tr '\n' ' ' < "$l/owner" 2>/dev/null)"; done; fi
+    git -C "$REPO" fetch -q 2>/dev/null; h=$(git -C "$REPO" rev-parse origin/main)
+    echo "origin/main: $h gate: $( [ -n "$API" ] && status_of "$h" "$GATE_CONTEXT" || echo unreadable)";;
+  *) usage;;
+esac
