@@ -1,0 +1,43 @@
+schema = 1
+project = "cdpl"
+
+[render]
+render_schema = 3
+
+# The crate's unit and integration tests (no tool on PATH is started by them: the store, the substituter and the clock are
+# fakes), the publisher's queue test against a throwaway queue, and the wait tool's test against a throwaway repository.
+[checks.test]
+kind = "commands"
+commands = [
+  ["cargo", "test", "--locked"],
+  ["sh", "publisher/nixdeploy-publisher.test.sh"],
+  ["sh", "publisher/nixdeploy-publication.test.sh"],
+  ["bash", "fleet-wait/fleet-wait.test.sh"],
+]
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+
+# The release is one static Linux binary (x86_64, musl: nixdeploy, publisher and receiver in one), the publisher script with its
+# helper, the wait tool, and SHA256SUMS, built only when a release is dispatched.
+[checks.release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CCID_RELEASE_*
+cache = false
+
+[release]
+kind = "binary"
+version = "Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["release-build"]
+
+[runtime]
+# what the publisher test and the wait tool's test start by name
+tools = ["python3", "jq", "git", "coreutils"]
+
+[toolchain]

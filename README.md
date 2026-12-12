@@ -1,0 +1,54 @@
+# cdpl
+
+<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
+**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
+<!-- ccid:security:end -->
+
+Delivery of prebuilt system closures: signed release pointers, receivers and activation. The deployment system's own code,
+released as files; the Nix modules that run it on a machine live in the deployer repository `nixdeploy`, which fetches a
+release of this repository by version and checksum and compiles nothing.
+
+| Path | What it is |
+|---|---|
+| `src/`, `tests/`, `Cargo.toml` | `nixdeploy`, publisher and receiver in one binary: `publish` signs a manifest naming what each machine should run; `receive` sizes that change against the machine's OWN store from narinfo metadata and activates, refuses, or routes the refusal to a reimage, reporting a typed outcome; `promote`, `rollout`, `notify`, `watch`, `recover`, `verify-release` around them (`nixdeploy --help`) |
+| `lib/schema.json` | the manifest schema, compiled into the binary |
+| [`publisher/`](publisher/README.md) | the publisher's queue worker (Python) and the build side's descriptor helpers (sh + jq) |
+| [`fleet-wait/`](fleet-wait/README.md) | a read-only wait-for-fact tool for the people and agents who land changes (landed, converged, published, CI gates) |
+
+```
+cargo test --locked
+sh publisher/nixdeploy-publisher.test.sh
+sh publisher/nixdeploy-publication.test.sh
+bash fleet-wait/fleet-wait.test.sh
+```
+
+The crate's tests start no external tool: the store, the substituter and the clock are fakes. The publisher tests need
+`python3` and `jq`, the wait tool's test `git`.
+
+## Releases
+
+A release carries, with a `SHA256SUMS` file, on the forge's release page:
+
+| Asset | What |
+|---|---|
+| `nixdeploy-v<version>-x86_64-unknown-linux-musl` | the binary, static (musl), no libraries at run time; `nixdeploy --version` names the release |
+| `nixdeploy-publisher-v<version>.py` | the publisher's queue worker |
+| `nixdeploy-publication-v<version>.sh` | the descriptor helpers |
+| `fleet-wait-v<version>` | the wait tool |
+
+The receiver starts `nix`, `nix-store` and the activation commands of the machine by name or by configured path. A release
+is built from the tagged commit by `.ci/release-build.sh`, only when one is dispatched.
+
+## The publisher as a subcommand (not done)
+
+The queue worker stays Python until it is rewritten on its own (one unit, its tests as the contract). A Rust
+`nixdeploy publish-queue` needs: strict JSON reading that refuses duplicate keys (serde_json does not by default: a
+visitor or a `serde_json::Value` pass with a key set); the descriptor checks (`requestId`, `sha256:` deployment set,
+token and plane allow-lists, store-path containment with no symlink escape); the canonical request encoding and its
+SHA-256; the drain loop (one pass, or a watch window polled at an interval); the hand-over to `promote` as a function
+call instead of a child process; the terminal-result read and the directory `fsync` before a queue root is removed. The
+two shell tests drive the worker from outside and stay the contract.
+
+## Licence
+
+LGPL-3.0-only WITH LGPL-3.0-linking-exception; see [LICENSE.md](LICENSE.md).
