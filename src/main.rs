@@ -45,6 +45,11 @@ fn main() -> ExitCode {
         "watch" => watch_main(rest),
         "recover" => recover_main(rest),
         "verify-release" => verify_release_main(rest),
+        // The release check asks the shipped binary which version it is.
+        "-V" | "--version" => {
+            println!("nixdeploy {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         "-h" | "--help" | "help" => {
             println!("{}", USAGE);
             ExitCode::SUCCESS
