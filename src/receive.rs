@@ -2520,6 +2520,13 @@ fn contract_notes_of_this_run(cfg: &ReceiverConfig, measured: &Measured) -> u32 
         })
 }
 
+fn failed_before_of(tx: &Journal) -> crate::contract::FailedBefore<'_> {
+    match tx.failed_before.as_deref() {
+        Some(snapshot) => crate::contract::FailedBefore::Snapshot(snapshot),
+        None => crate::contract::FailedBefore::Missing,
+    }
+}
+
 fn contract_verdict_path(cfg: &ReceiverConfig) -> PathBuf {
     cfg.state_directory
         .join(format!("contract-{}.json", cfg.plane.name))
@@ -2573,7 +2580,7 @@ fn run_gate(
     shipped: &Shipped,
     target: &str,
     stage: GateStage,
-    failed_before: Option<&[String]>,
+    failed_before: crate::contract::FailedBefore<'_>,
 ) -> activate::HealthGateOutcome {
     match activate::run_health_gate(&shipped.gate) {
         activate::HealthGateOutcome::Passed => {}
@@ -2810,7 +2817,7 @@ fn finish_transition(
         shipped,
         &target,
         GateStage::AfterActivation,
-        tx.failed_before.as_deref(),
+        failed_before_of(tx),
     ) {
         activate::HealthGateOutcome::Passed => {
             close_transition(cfg, env, tx, Phase::Completed);
@@ -3186,7 +3193,7 @@ fn converge_following(
             &shipped,
             &current,
             GateStage::AlreadyActive,
-            None,
+            crate::contract::FailedBefore::NotApplicable,
         ) {
             activate::HealthGateOutcome::Passed => {}
             activate::HealthGateOutcome::Unavailable { command, detail } => {
@@ -3427,7 +3434,7 @@ fn converge_following(
         &target_shipped,
         &target.store_path,
         GateStage::AfterActivation,
-        tx.failed_before.as_deref(),
+        failed_before_of(&tx),
     ) {
         activate::HealthGateOutcome::Passed => {
             close_transition(cfg, env, &mut tx, Phase::Completed);

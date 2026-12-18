@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- contract: when the failed units could not be listed BEFORE the activation, the gate is `unavailable` (no verdict, no rollback), not a pass on notes alone: a unit the switch broke cannot be told from one that was already failing.
 - receiver: a declared point of no return applies only to a transition that CHANGES the state epoch. `transition.noReturnFrom` is host configuration, so every later closure of the host carries it; a switch to a closure of the same epoch as the one running changes no state format and keeps the ordinary rollback and pin.
 - receiver: a lost or restored floor is loud. Every run reconciles the floor file with two independent witnesses (the state epoch of the running closure; the epoch of an unfinished transition past its point of no return). If either is higher than the file says, the file is raised and the run FAILS with stage `floor`, so the loss is seen; the floor is never lowered by a run.
 - receiver: the floor guards EVERY activation. One function (`floor_permits`) is asked by the single place that activates a closure (new target, resume, completion of a cut-short switch) and by the single place that rolls back; a unit test counts the calls so a new path cannot skip it. A predecessor below the floor is never restored: the failure is `blocked` and the machine goes forward. Pending completion of an active closure below the floor is skipped (the run goes on to the published target); a stale journal whose target is below the floor is closed, not resumed.

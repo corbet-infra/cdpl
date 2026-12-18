@@ -157,6 +157,19 @@ fn unit_names(listing: &str) -> Vec<String> {
         .collect()
 }
 
+/// What is known of the failed units from before the activation.
+#[derive(Debug, Clone, Copy)]
+pub enum FailedBefore<'a> {
+    /// No activation to compare against (a target that was already active): the failed units are
+    /// only reported.
+    NotApplicable,
+    /// The failed units as they were when the transition was decided.
+    Snapshot(&'a [String]),
+    /// An activation happened and the snapshot could not be taken: a unit the switch broke cannot
+    /// be told from one that was already failing, so no verdict on them is possible.
+    Missing,
+}
+
 /// Judges `contract` against this machine. `repair` is the receiver's own answer to "can this
 /// machine still read a signed publication?" (`None`: not asked, `Some(Err(why))`: it cannot).
 /// `failed_before` is `failed_units` as taken before the activation (`None`: no snapshot, as for a
@@ -167,7 +180,7 @@ fn unit_names(listing: &str) -> Vec<String> {
 pub fn judge(
     contract: &Contract,
     repair: Option<Result<(), String>>,
-    failed_before: Option<&[String]>,
+    failed_before: FailedBefore<'_>,
 ) -> Verdict {
     let mut verdict = Verdict::default();
 
@@ -258,11 +271,20 @@ pub fn judge(
             Err(e) if e.contains("printed nothing") => Ok(Vec::new()),
             Err(e) => Err(e),
         };
+        if matches!(failed_before, FailedBefore::Missing) {
+            verdict.unavailable.push(
+                "the failed units could not be listed before the activation: a unit the switch \
+                 broke cannot be told from one that was already failing"
+                    .to_string(),
+            );
+        }
         match after {
-            Err(e) if failed_before.is_some() => verdict.unavailable.push(format!(
-                "the failed units could not be listed after the activation: {}",
-                e
-            )),
+            Err(e) if matches!(failed_before, FailedBefore::Snapshot(_)) => {
+                verdict.unavailable.push(format!(
+                    "the failed units could not be listed after the activation: {}",
+                    e
+                ))
+            }
             Err(e) => verdict
                 .notes
                 .push(format!("the failed units could not be listed: {}", e)),
@@ -282,8 +304,11 @@ pub fn judge(
                     if named.iter().any(|n| n.as_str() == unit) {
                         continue; // judged by its own state above
                     }
-                    let before = failed_before.is_some_and(|b| b.contains(unit));
-                    if failed_before.is_some() && !before && !excused(unit) {
+                    let (judging, before) = match failed_before {
+                        FailedBefore::Snapshot(b) => (true, b.contains(unit)),
+                        _ => (false, false),
+                    };
+                    if judging && !before && !excused(unit) {
                         verdict.fatal.push(format!(
                             "{} failed during the activation and the contract does not name it \
                              (declare it deferred or informational if that is expected)",
@@ -412,13 +437,13 @@ mod tests {
             baseline: vec!["sshd.service".to_string()],
             ..Contract::default()
         };
-        let verdict = judge(&contract, None, None);
+        let verdict = judge(&contract, None, FailedBefore::NotApplicable);
         assert!(verdict.fatal.is_empty());
         assert_eq!(verdict.unavailable.len(), 1);
     }
 
     #[test]
     fn an_empty_contract_is_clean() {
-        assert!(judge(&Contract::default(), None, None).is_clean());
+        assert!(judge(&Contract::default(), None, FailedBefore::NotApplicable).is_clean());
     }
 }

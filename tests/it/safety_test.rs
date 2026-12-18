@@ -2489,3 +2489,43 @@ fn a_switch_that_raises_the_epoch_is_still_no_return() {
     );
     assert!(lines(&rollbacks).is_empty());
 }
+
+// ---- delta review: no snapshot of the failed units means no verdict on them ----
+
+#[test]
+fn a_contract_that_cannot_snapshot_the_failed_units_does_not_pass_on_notes_alone() {
+    let fixture = Fixture::new("dr-no-snapshot", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "active");
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "baseline": ["core.service"] }),
+    );
+    // The failed-units command cannot be run at all (before or after the switch).
+    let mut shipped: serde_json::Value =
+        serde_json::from_str(env.shipped.borrow()[NEW_PATH].as_ref().unwrap()).unwrap();
+    shipped["contract"]["failedCommand"] = "/nonexistent/list-failed".into();
+    env.shipped
+        .borrow_mut()
+        .insert(NEW_PATH.to_string(), Some(shipped.to_string()));
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Failed {
+                stage: Stage::HealthCheckUnavailable,
+                ..
+            }
+        ),
+        "an unanswerable failed-units question is not a pass: {outcome:?}"
+    );
+    assert!(
+        lines(&rollbacks).is_empty(),
+        "and not a reason to roll back either"
+    );
+}
