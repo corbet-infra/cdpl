@@ -116,6 +116,10 @@ pub struct Journal {
     /// already failing. `None`: no contract, no command, or the command could not be asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_before: Option<Vec<String>>,
+    /// The state epoch the target declares (`transition.stateEpoch` of its own shipped config):
+    /// raised into the plane's floor when the transition crosses its point of no return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_epoch: Option<u64>,
     /// Whether the target declares a contract (`contract.rs`).
     #[serde(default)]
     pub contract: bool,
@@ -168,6 +172,7 @@ impl Journal {
             attempts: 0,
             no_return_from: None,
             failed_before: None,
+            state_epoch: None,
             contract: false,
             reached_gate: false,
             needs: None,
@@ -438,4 +443,79 @@ pub fn combine(
         state_epoch: shipped.and_then(|s| s.state_epoch),
         migrates_from: shipped.and_then(|s| s.migrates_from),
     }
+}
+
+const FLOOR_VERSION: u32 = 1;
+
+/// The lowest state epoch this plane may run, `floor-<plane>.json`: raised, durably, BEFORE a
+/// transition that may not go backward can write anything its predecessor cannot read. It keeps
+/// the old closure from running again by any route the receiver controls: a later publication
+/// naming it (a revert), a supersede, a completion, or a fallback it finds active.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Floor {
+    pub version: u32,
+    pub plane: String,
+    pub epoch: u64,
+    pub raised_by: String,
+    pub at: u64,
+}
+
+pub fn floor_path(cfg: &ReceiverConfig) -> PathBuf {
+    cfg.state_directory
+        .join(format!("floor-{}.json", cfg.plane.name))
+}
+
+pub fn load_floor(cfg: &ReceiverConfig) -> Result<Option<Floor>, String> {
+    let path = floor_path(cfg);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("reading {}: {}", path.display(), e)),
+    };
+    let floor: Floor =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parsing {}: {}", path.display(), e))?;
+    if floor.version != FLOOR_VERSION || floor.plane != cfg.plane.name {
+        return Err(format!(
+            "{} is not this plane's floor (version {}, plane {:?})",
+            path.display(),
+            floor.version,
+            floor.plane
+        ));
+    }
+    Ok(Some(floor))
+}
+
+/// Sets the floor to `epoch` (durably: file, then directory). Raising is the normal case; a
+/// target that was admitted through `migratesFrom` lowers it to its own epoch.
+pub fn store_floor(
+    cfg: &ReceiverConfig,
+    epoch: u64,
+    raised_by: &str,
+    now: u64,
+) -> Result<(), String> {
+    let floor = Floor {
+        version: FLOOR_VERSION,
+        plane: cfg.plane.name.clone(),
+        epoch,
+        raised_by: raised_by.to_string(),
+        at: now,
+    };
+    let mut bytes =
+        serde_json::to_vec_pretty(&floor).map_err(|e| format!("serializing the floor: {}", e))?;
+    bytes.push(b'\n');
+    let path = floor_path(cfg);
+    fs::create_dir_all(&cfg.state_directory)
+        .map_err(|e| format!("preparing {}: {}", cfg.state_directory.display(), e))?;
+    atomicfile::write_atomic(&path, &bytes, 0o600)
+        .map_err(|e| format!("persisting the floor {}: {}", path.display(), e))?;
+    fs::File::open(&cfg.state_directory)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| {
+            format!(
+                "syncing {} after the floor: {}",
+                cfg.state_directory.display(),
+                e
+            )
+        })
 }

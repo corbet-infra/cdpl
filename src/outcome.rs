@@ -255,6 +255,12 @@ pub enum Stage {
     /// and the next run tries to complete the transition forward. The detail says what it
     /// needs. Distinct from `Rollback`, which is a rollback that was attempted and did not hold.
     Blocked,
+    /// The target (or the closure the machine runs) carries a state epoch BELOW the floor this
+    /// plane keeps (`floor-<plane>.json`): a transition that may not go backward has crossed its
+    /// point, and a closure from before it would run against state it cannot read. The receiver
+    /// refuses to activate it, pins nothing, and leaves the machine as it is. A target that
+    /// declares `migratesFrom` the floor's epoch is the procedure that may go back.
+    Floor,
     /// A partial activation or health failure was followed by a rollback command that did
     /// not both exit zero and restore the exact pre-activation closure (or no rollback is
     /// configured). The most urgent `Failed` stage: the target is pinned, but the machine's

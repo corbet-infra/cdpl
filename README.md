@@ -69,6 +69,23 @@ command). A unit that is failed after the switch and was not failed before it (`
 a switch that selected the target but reported failed jobs goes on to the contract instead of being rolled back, for targets
 that declare one; without a contract nothing changes.
 
+### The floor: the old closure does not come back
+
+Not going back automatically is not enough: a later publication can name the old closure again (a revert under pressure), and
+the boot menu can fall back to it. A closure that changes how persistent state is read declares `transition.stateEpoch = N`.
+When its transition crosses the point of no return the receiver writes `floor-<plane>.json` (epoch N), durably, BEFORE the
+switch can write anything. From then on every closure whose own epoch (0 for one that declares nothing) is below the floor is
+refused with stage `floor`: as a new target, on resume, when completing a switch, and as the supersede of a blocked
+transition; and an active closure below it is not called current. A target that declares `migratesFrom = N` is the only way
+down (it is the procedure that reads the newer layout back); it lowers the floor to its own epoch when it crosses. To lower the
+floor by hand remove the file.
+
+The bootloader: `switch-to-configuration` installs the boot entry of the target BEFORE it stops anything, so a switch that has
+begun boots the target. What the receiver cannot do is stop the boot menu or systemd-boot boot counting from falling back to an
+older entry later; the floor then makes the receiver refuse to call that older closure current and keep converging forward, and
+the nixdeploy module asserts that boot counting is off on a host that declares a transition. After completion, remove the
+pre-change generations from the boot menu.
+
 ### The pointer, replay and the receiver's result
 
 `promote --pointer` makes the stable channel a signed pointer: `{ generation, deploymentSetId, predecessorDeploymentSetId, release }`,

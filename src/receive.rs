@@ -1676,6 +1676,16 @@ fn close_transition(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal, phase
 /// runs (as this process's child, or under the switch unit when the adapter declares a
 /// supervisor), and the journal says `switched` with the result.
 fn attempt_activation(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal) -> AttemptResult {
+    // Crossing a `switch` point of no return raises the floor FIRST, durably: from the moment
+    // the switch may start, the closure it replaces must never come back.
+    if tx.no_return_from == Some(crate::release::NoReturnPoint::Switch) {
+        if let Err(detail) = raise_floor(cfg, env, tx) {
+            return AttemptResult::NotStarted(Outcome::Failed {
+                stage: Stage::State,
+                detail: format!("{}; nothing was activated", detail),
+            });
+        }
+    }
     tx.phase = Phase::Switching;
     tx.attempts += 1;
     tx.switch_ran = false;
@@ -2200,6 +2210,56 @@ fn converge(
     converge_following(cfg, env, measured, config_digest, true)
 }
 
+/// The state epoch a closure declares (0: a closure that declares nothing).
+fn closure_epoch(shipped: &Shipped) -> u64 {
+    shipped
+        .transition
+        .as_ref()
+        .and_then(|t| t.state_epoch)
+        .unwrap_or(0)
+}
+
+/// Refuses a closure below the plane's floor, unless it declares that it migrates back from the
+/// floor's epoch. Pins nothing and changes nothing: the machine stays as it is.
+fn check_floor(cfg: &ReceiverConfig, closure: &str, shipped: &Shipped) -> Result<(), Outcome> {
+    let floor = transition::load_floor(cfg).map_err(|detail| Outcome::Failed {
+        stage: Stage::State,
+        detail,
+    })?;
+    let Some(floor) = floor else {
+        return Ok(());
+    };
+    let epoch = closure_epoch(shipped);
+    let migrates = shipped.transition.as_ref().and_then(|t| t.migrates_from);
+    if epoch < floor.epoch && migrates != Some(floor.epoch) {
+        return Err(Outcome::Failed {
+            stage: Stage::Floor,
+            detail: format!(
+                "closure {:?} carries state epoch {} and this plane's floor is {} (raised by {:?}): \
+                 it would run against state it cannot read, so it is refused, nothing was \
+                 activated and nothing is pinned. Only a target that declares migratesFrom = {} may \
+                 go below the floor; to lower it on purpose remove {}",
+                closure,
+                epoch,
+                floor.epoch,
+                floor.raised_by,
+                floor.epoch,
+                transition::floor_path(cfg).display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Raises the floor to the transition's own epoch when it crosses its point of no return. Durable
+/// before the caller goes on: a crash right after must still find the floor.
+fn raise_floor(cfg: &ReceiverConfig, env: &dyn Env, tx: &Journal) -> Result<(), String> {
+    match tx.state_epoch {
+        Some(epoch) => transition::store_floor(cfg, epoch, &tx.target, env.now_unix()),
+        None => Ok(()),
+    }
+}
+
 /// Where a gate runs: right after an activation, or on a target that was already active.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GateStage {
@@ -2481,9 +2541,23 @@ fn superseded_by_newer_pointer(cfg: &ReceiverConfig, env: &dyn Env, tx: &Journal
     ) else {
         return false;
     };
-    let Some(pointer) = target.pointer else {
+    let Some(pointer) = target.pointer.clone() else {
         return false;
     };
+    // A newer generation that names a closure below the floor (a revert) is not a repair: the
+    // blocked transition is continued forward instead.
+    let judged = env
+        .realize(cfg, &target.store_path)
+        .map_err(|_| ())
+        .and_then(|()| resolve_shipped(cfg, env, &target.store_path).map_err(|_| ()));
+    match judged {
+        Ok(shipped) => {
+            if check_floor(cfg, &target.store_path, &shipped).is_err() {
+                return false;
+            }
+        }
+        Err(()) => return false,
+    }
     let accepted = load_pointer_mark(cfg)
         .ok()
         .flatten()
@@ -2499,6 +2573,15 @@ fn finish_transition(
     tx: &mut Journal,
     shipped: &Shipped,
 ) -> Result<(), Outcome> {
+    if tx.no_return_from == Some(crate::release::NoReturnPoint::Gate) {
+        raise_floor(cfg, env, tx).map_err(|detail| Outcome::Failed {
+            stage: Stage::State,
+            detail: format!(
+                "{}; the target is active but its floor is not recorded, the transition stays open",
+                detail
+            ),
+        })?;
+    }
     tx.phase = Phase::Verifying;
     tx.reached_gate = true;
     if let Err(detail) = transition::store(cfg, tx, env.now_unix()) {
@@ -2852,6 +2935,11 @@ fn converge_following(
                 }
             }
         };
+        // A machine that fell back (boot menu, boot counting) to a closure below the floor is not
+        // "current", whatever the publication says.
+        if let Err(outcome) = check_floor(cfg, &current, &shipped) {
+            return outcome;
+        }
         match run_gate(
             cfg,
             env,
@@ -2981,6 +3069,11 @@ fn converge_following(
         }
     };
 
+    // The floor comes before any hold or actuator: a closure below it is not a candidate.
+    if let Err(outcome) = check_floor(cfg, &target.store_path, &target_shipped) {
+        return outcome;
+    }
+
     // After the ceiling decision and before any actuator: a hold must leave the machine
     // untouched, so there is nothing to roll back and nothing to pin. The target is
     // deliberately re-evaluated on the next run (see `hold.rs` and `Outcome::Held`).
@@ -3026,6 +3119,7 @@ fn converge_following(
     );
     tx.no_return_from = declared.no_return_from;
     tx.needs = declared.needs;
+    tx.state_epoch = declared.state_epoch;
     if let Err(detail) = transition::store(cfg, &mut tx, env.now_unix()) {
         return Outcome::Failed {
             stage: Stage::State,
@@ -3049,6 +3143,17 @@ fn converge_following(
         }
     };
 
+    if tx.no_return_from == Some(crate::release::NoReturnPoint::Gate) {
+        if let Err(detail) = raise_floor(cfg, env, &tx) {
+            return Outcome::Failed {
+                stage: Stage::State,
+                detail: format!(
+                    "{}; the target is active but its floor is not recorded, the next run resumes the transition",
+                    detail
+                ),
+            };
+        }
+    }
     tx.phase = Phase::Verifying;
     tx.reached_gate = true;
     if let Err(detail) = transition::store(cfg, &mut tx, env.now_unix()) {

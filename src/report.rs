@@ -222,7 +222,8 @@ pub fn stage_rejects_target(stage: Stage) -> bool {
         | Stage::Reimage
         // Past the declared point of no return and failed: this host will not take this target
         // unless something else changes, and the ring must not go on.
-        | Stage::Blocked => true,
+        | Stage::Blocked
+        | Stage::Floor => true,
         // The run did not get far enough to say anything about the target, or its probe
         // never ran, or only boot durability is unreconciled: not (yet) healthy, but a later
         // tick can still turn it into a verdict either way.

@@ -1812,6 +1812,11 @@ fn declare(
         .insert(closure.to_string(), Some(closure_config(transition)));
 }
 
+fn floor_epoch(config: &Path) -> Option<u64> {
+    let bytes = fs::read(state_dir(config).join("floor-nixos.json")).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&bytes).ok()?["epoch"].as_u64()
+}
+
 fn storage_closure() -> serde_json::Value {
     serde_json::json!({
         "noReturnFrom": "switch",
@@ -1876,4 +1881,144 @@ fn the_earlier_of_the_two_declared_points_applies() {
         "{outcome:?}"
     );
     assert!(lines(&rollbacks).is_empty());
+}
+
+#[test]
+fn crossing_the_point_raises_a_persistent_floor_and_a_revert_publication_does_not_supersede_a_blocked_transition(
+) {
+    let fixture = Fixture::new("b2-revert", None);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer().unwrap();
+    let (config, log, rollbacks) = failing_switch_config(&fixture, 4);
+    let env = pointer_env(&fixture, &origin);
+    declare(&env, NEW_PATH, Some(storage_closure()));
+    declare(&env, OTHER, None); // W: the closure of before the change
+    let a = origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Failed {
+            stage: Stage::Blocked,
+            ..
+        }
+    ));
+    assert_eq!(
+        floor_epoch(&config),
+        Some(2),
+        "raised BEFORE the switch could write anything"
+    );
+
+    // Somebody publishes W again, as a higher generation (a revert under pressure).
+    origin.promote(OTHER, 2, None, a.deployment_set_id, WHEN_2);
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        !lines(&log).contains(&OTHER.to_string()),
+        "W must never run on the new layout: {:?}",
+        lines(&log)
+    );
+    assert!(lines(&rollbacks).is_empty());
+    assert!(matches!(&outcome, Outcome::Failed { .. }), "{outcome:?}");
+    assert_eq!(fixture.current_path(), NEW_PATH);
+    assert_eq!(
+        journal(&config).unwrap().target,
+        NEW_PATH,
+        "X is still being continued"
+    );
+}
+
+#[test]
+fn below_the_floor_no_target_is_activated_and_nothing_is_pinned() {
+    let fixture = Fixture::new("b2-floor", None);
+    let origin = Origin::new(&fixture);
+    let config = fixture.config(Some(10_000), None, false);
+    let log = logging_activation(&fixture, &config, None);
+    let env = pointer_env(&fixture, &origin);
+    declare(&env, NEW_PATH, Some(storage_closure()));
+    declare(&env, OTHER, None);
+    let a = origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    assert_eq!(floor_epoch(&config), Some(2));
+
+    origin.promote(OTHER, 2, None, a.deployment_set_id, WHEN_2);
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::Floor, "{detail}");
+            assert!(detail.contains("below"), "{detail}");
+        }
+        other => panic!("want a floor refusal, got {other:?}"),
+    }
+    assert_eq!(
+        lines(&log),
+        vec![NEW_PATH.to_string()],
+        "W was not activated"
+    );
+    assert_eq!(fixture.current_path(), NEW_PATH);
+    assert!(!state_dir(&config)
+        .join("rejected-target-nixos.json")
+        .exists());
+}
+
+#[test]
+fn a_reverse_target_that_declares_the_migration_may_go_below_the_floor_and_lowers_it() {
+    let fixture = Fixture::new("b2-reverse", None);
+    let origin = Origin::new(&fixture);
+    let config = fixture.config(Some(10_000), None, false);
+    let log = logging_activation(&fixture, &config, None);
+    let env = pointer_env(&fixture, &origin);
+    declare(&env, NEW_PATH, Some(storage_closure()));
+    // R: the old software again, shipped WITH the procedure that reads the new layout back.
+    declare(
+        &env,
+        OTHER,
+        Some(serde_json::json!({ "noReturnFrom": "switch", "stateEpoch": 1, "migratesFrom": 2 })),
+    );
+    origin.store.enable_pointer().unwrap();
+    let a = origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    origin.promote(OTHER, 2, None, a.deployment_set_id, WHEN_2);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert_eq!(lines(&log), vec![NEW_PATH.to_string(), OTHER.to_string()]);
+    assert_eq!(floor_epoch(&config), Some(1));
+}
+
+#[test]
+fn an_active_closure_below_the_floor_is_not_called_current() {
+    // The boot menu (or boot counting) put the machine back on W; W is also what is published.
+    let fixture = Fixture::new("b2-fallback", None);
+    let origin = Origin::new(&fixture);
+    let config = fixture.config(Some(10_000), None, false);
+    let env = pointer_env(&fixture, &origin);
+    declare(&env, NEW_PATH, None); // the published target is a pre-change closure
+    fs::write(
+        state_dir(&config).join("floor-nixos.json"),
+        serde_json::json!({ "version": 1, "plane": "nixos", "epoch": 2, "raisedBy": OTHER, "at": 1 })
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(&fixture.state, NEW_PATH).unwrap();
+    origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Failed {
+                stage: Stage::Floor,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
 }
