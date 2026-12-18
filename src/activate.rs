@@ -420,6 +420,19 @@ pub fn probe(cmd: &str) -> Result<bool, String> {
     }
 }
 
+/// Runs a probe command and returns its exit status. `Err` when it could not be run at all or was
+/// ended by a signal.
+pub fn probe_code(cmd: &str) -> Result<i32, String> {
+    let argv = tokenize(cmd)?;
+    let (bin, args) = argv
+        .split_first()
+        .ok_or_else(|| "empty command".to_string())?;
+    match Command::new(bin).args(args).status() {
+        Ok(status) => status.code().ok_or_else(|| "ended by a signal".to_string()),
+        Err(e) => Err(format!("could not run: {}", e)),
+    }
+}
+
 /// Runs the operator's `holdWhile` guard. Zero means "the moment is right"; anything else
 /// holds. Unlike the health gate, a command that cannot run does NOT pass: an unanswerable
 /// "is it safe to switch now?" is not a yes (the same rule as `holdUnits`' preflight).

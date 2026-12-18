@@ -1554,3 +1554,58 @@ fn a_failed_run_is_reported_failed_and_a_hold_is_not_reported_at_all() {
     ));
     assert!(!state_dir(&config).join("result-nixos.json").exists());
 }
+
+// ---------------------------------------------------------------------------------------
+// Review blockers
+// ---------------------------------------------------------------------------------------
+
+// B4: an operator's own switch is running, or an empty list survived a finished one
+
+#[test]
+fn a_switch_somebody_else_is_running_holds_the_run_instead_of_being_completed() {
+    let fixture = Fixture::new("b4-busy", None);
+    let config = fixture.config(Some(10_000), None, false);
+    let log = logging_activation(&fixture, &config, None);
+    // The probe's third answer: exit 75 = "the switch lock is held", the lists are not ours.
+    patch_config(&config, |doc| {
+        doc["activation"]["pending"] = sh("exit 75").into();
+    });
+    let env = fixture.env(None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Held { .. }), "{outcome:?}");
+    assert!(
+        lines(&log).is_empty(),
+        "nothing is activated over somebody else's switch"
+    );
+    assert_eq!(fixture.current_path(), OLD_PATH);
+    assert!(journal(&config).is_none());
+}
+
+#[test]
+fn a_blocked_completion_of_the_active_closure_is_closed_when_somebody_switched_since() {
+    let fixture = Fixture::new("b4-changed", None);
+    let config = fixture.config(Some(10_000), None, false);
+    let log = logging_activation(&fixture, &config, None);
+    // An earlier run could not complete the switch of OLD (target == predecessor, blocked);
+    // meanwhile an operator's nixos-rebuild put OTHER on the machine.
+    seed_journal(&config, OLD_PATH, OLD_PATH, Phase::Blocked);
+    fs::write(&fixture.state, OTHER).unwrap();
+    let mut env = fixture.env(None);
+    env.present.insert(OTHER.to_string());
+
+    let _ = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        !lines(&log).contains(&OLD_PATH.to_string()),
+        "the old closure must not be activated over the operator's newer system: {:?}",
+        lines(&log)
+    );
+    assert_eq!(
+        lines(&log),
+        vec![NEW_PATH.to_string()],
+        "only the published target is taken, from where the operator left the machine"
+    );
+    assert_eq!(journal(&config).unwrap().target, NEW_PATH);
+}

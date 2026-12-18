@@ -2358,6 +2358,18 @@ fn resume_transition(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Outcome>
         ),
     })?;
 
+    // Completing a switch nobody here decided (target == predecessor): if the machine has moved
+    // on since, somebody else switched it, and re-activating the old closure would put it back
+    // over their newer system. Close it.
+    if tx.target == tx.predecessor && current != tx.target {
+        close_transition(cfg, env, &mut tx, Phase::Superseded);
+        eprintln!(
+            "nixdeploy: receive: the unfinished switch of {:?} is closed: the machine runs {:?} now",
+            tx.target, current
+        );
+        return Ok(());
+    }
+
     if tx.phase == Phase::Intent && current != tx.target {
         close_transition(cfg, env, &mut tx, Phase::RolledBack);
         eprintln!(
@@ -2561,6 +2573,9 @@ fn block_transition(
     }
 }
 
+/// The exit status of `activation.pending` that says a switch is running right now.
+const PENDING_BUSY: i32 = 75;
+
 /// An interrupted switch can leave work behind with no journal at all (the process that started
 /// it predates the journal, or the journal was lost). The adapter's `pending` probe says so; the
 /// active closure is then activated again, which completes that work, and judged by its gate.
@@ -2568,9 +2583,22 @@ fn complete_pending_switch(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Ou
     let Some(probe) = cfg.activation.pending.as_deref() else {
         return Ok(());
     };
-    match activate::probe(probe) {
-        Ok(false) => return Ok(()),
-        Ok(true) => {}
+    // Three answers: 0 = an interrupted switch left work behind, 75 = a switch is running right now
+    // (somebody else's, such as an operator's `nixos-rebuild switch`: what it leaves in the
+    // lists is not ours to complete), anything else = nothing is pending.
+    match activate::probe_code(probe) {
+        Ok(0) => {}
+        Ok(PENDING_BUSY) => {
+            eprintln!(
+                "nixdeploy: receive: a switch is running that this receiver did not start; \
+                 holding the run, the machine is untouched and the next run asks again"
+            );
+            return Err(Outcome::Held {
+                units: Vec::new(),
+                reason: HeldReason::Guard,
+            });
+        }
+        Ok(_) => return Ok(()),
         Err(detail) => {
             eprintln!(
                 "nixdeploy: receive: the pending-switch probe could not run ({}); assuming nothing is pending",
