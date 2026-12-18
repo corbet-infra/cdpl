@@ -898,3 +898,385 @@ fn the_declaration_is_signed_into_the_release_and_the_promote_flag_writes_it() {
         assert!(result.is_err(), "{bad} must be a usage error");
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// S4: the contract gate
+// ---------------------------------------------------------------------------------------
+
+/// A world of fake units: the state of each is the content of a file, "starting" one writes
+/// `active`, and the failed-units listing is a file.
+struct Units {
+    dir: PathBuf,
+}
+
+impl Units {
+    fn new(fixture: &Fixture) -> Units {
+        let dir = fixture.dir.join("units");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("failed"), b"").unwrap();
+        Units { dir }
+    }
+
+    fn set(&self, unit: &str, state: &str) {
+        fs::write(self.dir.join(unit), format!("{state}\n")).unwrap();
+    }
+
+    fn fail(&self, listing: &str) {
+        fs::write(self.dir.join("failed"), listing).unwrap();
+    }
+
+    fn started(&self) -> Vec<String> {
+        lines(&self.dir.join("started.log"))
+    }
+
+    fn state_command(&self) -> String {
+        sh(&format!("cat {}/$0", self.dir.display()))
+    }
+
+    fn start_command(&self) -> String {
+        sh(&format!(
+            "echo $0 >> {d}/started.log; echo active > {d}/$0",
+            d = self.dir.display()
+        ))
+    }
+
+    fn failed_command(&self) -> String {
+        sh(&format!("cat {}/failed", self.dir.display()))
+    }
+}
+
+/// The receiver config of a switch that selects the target and exits 4, judged by `contract`
+/// (the contract the target closure ships), with a rollback that leaves a marker.
+fn contract_world(
+    fixture: &Fixture,
+    env: &crate::pipeline_test::TestEnv,
+    units: &Units,
+    mut contract: serde_json::Value,
+) -> (PathBuf, PathBuf) {
+    let (config, _log, rollbacks) = failing_switch_config(fixture, 4);
+    patch_config(&config, |doc| {
+        doc["activation"]["selectedExitCodes"] = serde_json::json!([4]);
+    });
+    contract["stateCommand"] = units.state_command().into();
+    contract["startCommand"] = units.start_command().into();
+    contract["failedCommand"] = units.failed_command().into();
+    let shipped = serde_json::json!({
+        "plane": { "name": "nixos", "backend": "nixos" },
+        "healthGate": [],
+        "contract": contract,
+    });
+    env.shipped
+        .borrow_mut()
+        .insert(NEW_PATH.to_string(), Some(shipped.to_string()));
+    (config, rollbacks)
+}
+
+#[test]
+fn an_unrelated_failed_unit_is_reported_and_does_not_roll_back_a_good_switch() {
+    // The incident: the switch exited 4 because a unit that reports to the cluster failed while
+    // the cluster was restarting, and the machine was rolled back for it.
+    let fixture = Fixture::new("ct-unrelated", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "active");
+    units.fail("delivery-time.service  loaded failed failed  accounting\n");
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "baseline": ["core.service"] }),
+    );
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(lines(&rollbacks).is_empty());
+    assert_eq!(fixture.current_path(), NEW_PATH);
+    assert_eq!(journal(&config).unwrap().phase, Phase::Completed);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir(&config).join("contract-nixos.json")).unwrap())
+            .unwrap();
+    let notes = verdict["notes"].to_string();
+    assert!(notes.contains("delivery-time.service"), "{notes}");
+    assert!(verdict["fatal"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_required_unit_that_is_down_fails_the_gate_and_rolls_back() {
+    let fixture = Fixture::new("ct-required", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "failed");
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "baseline": ["core.service"] }),
+    );
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::HealthCheckFailed);
+            assert!(
+                detail.contains("core.service must be active and is failed"),
+                "{detail}"
+            );
+        }
+        other => panic!("want a failed gate, got {other:?}"),
+    }
+    assert!(!lines(&rollbacks).is_empty());
+    assert_eq!(fixture.current_path(), OLD_PATH);
+}
+
+#[test]
+fn a_service_the_switch_stopped_must_be_back_and_one_declared_stopped_must_not_be() {
+    let fixture = Fixture::new("ct-return", None);
+    let units = Units::new(&fixture);
+    units.set("writer.service", "inactive"); // stopped by the switch, never came back
+    units.set("old.service", "active"); // declared stopped, still running
+    let env = fixture.env(None);
+    let (config, _rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({
+            "mustReturn": ["writer.service"],
+            "services": [{ "unit": "old.service", "state": "inactive" }],
+        }),
+    );
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::HealthCheckFailed);
+            assert!(
+                detail.contains("writer.service must be active and is inactive"),
+                "{detail}"
+            );
+            assert!(
+                detail.contains("old.service must be stopped and is active"),
+                "{detail}"
+            );
+        }
+        other => panic!("want a failed gate, got {other:?}"),
+    }
+}
+
+#[test]
+fn expected_mounts_are_read_from_the_mount_table() {
+    let fixture = Fixture::new("ct-mounts", None);
+    let units = Units::new(&fixture);
+    let table = fixture.dir.join("mountinfo");
+    fs::write(
+        &table,
+        "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n40 22 0:30 / /srv/pool rw - zfs p rw\n",
+    )
+    .unwrap();
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({
+            "mounts": ["/srv/pool"],
+            "mountsFile": table.display().to_string(),
+        }),
+    );
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    assert!(lines(&rollbacks).is_empty());
+
+    // The same contract with a mount that is not there.
+    let fixture = Fixture::new("ct-mounts-missing", None);
+    let units = Units::new(&fixture);
+    let table = fixture.dir.join("mountinfo");
+    fs::write(&table, "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({
+            "mounts": ["/srv/pool"],
+            "mountsFile": table.display().to_string(),
+        }),
+    );
+    match nixdeploy::receive::run_with(&config, &env) {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(stage, Stage::HealthCheckFailed);
+            assert!(detail.contains("/srv/pool is not mounted"), "{detail}");
+        }
+        other => panic!("want a failed gate, got {other:?}"),
+    }
+    assert!(!lines(&rollbacks).is_empty());
+}
+
+#[test]
+fn readiness_is_a_command_and_a_probe_that_cannot_run_is_not_an_unhealthy_machine() {
+    let fixture = Fixture::new("ct-ready", None);
+    let units = Units::new(&fixture);
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "readiness": [sh("exit 1")] }),
+    );
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Failed {
+            stage: Stage::HealthCheckFailed,
+            ..
+        }
+    ));
+    assert!(!lines(&rollbacks).is_empty());
+
+    let fixture = Fixture::new("ct-ready-broken", None);
+    let units = Units::new(&fixture);
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "readiness": ["/nonexistent/probe"] }),
+    );
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Failed {
+            stage: Stage::HealthCheckUnavailable,
+            ..
+        }
+    ));
+    assert!(
+        lines(&rollbacks).is_empty(),
+        "a probe that cannot run rolls nothing back"
+    );
+    assert_eq!(fixture.current_path(), NEW_PATH);
+}
+
+#[test]
+fn deferred_units_start_once_the_rest_holds_and_report_their_own_result() {
+    let fixture = Fixture::new("ct-deferred", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "active");
+    let env = fixture.env(None);
+    let (config, _rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({
+            "baseline": ["core.service"],
+            "deferred": ["delivery-time.service"],
+        }),
+    );
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert_eq!(units.started(), vec!["delivery-time.service".to_string()]);
+
+    // Not while the contract fails: a unit that waits for readiness must not be started on a
+    // machine that is about to be rolled back.
+    let fixture = Fixture::new("ct-deferred-failing", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "failed");
+    let env = fixture.env(None);
+    let (config, _rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({
+            "baseline": ["core.service"],
+            "deferred": ["delivery-time.service"],
+        }),
+    );
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Failed {
+            stage: Stage::HealthCheckFailed,
+            ..
+        }
+    ));
+    assert!(units.started().is_empty());
+}
+
+#[test]
+fn a_machine_that_could_no_longer_receive_a_repair_does_not_pass() {
+    let fixture = Fixture::new("ct-repair", None);
+    let units = Units::new(&fixture);
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(&fixture, &env, &units, serde_json::json!({}));
+    // The switch takes the publication's origin away (as a restarted cluster took the pod that
+    // served it): the activation selects the target, exits 4, and the manifest is gone.
+    let manifest = fixture.dir.join("manifest.json");
+    patch_config(&config, |doc| {
+        let activate = doc["activation"]["activate"].as_str().unwrap().to_string();
+        let activate = activate.replacen(
+            " exit 4",
+            &format!(" rm -f {}; exit 4", manifest.display()),
+            1,
+        );
+        doc["activation"]["activate"] = activate.into();
+    });
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::HealthCheckFailed);
+            assert!(detail.contains("could not receive a repair"), "{detail}");
+        }
+        other => panic!("want a failed gate, got {other:?}"),
+    }
+    assert!(!lines(&rollbacks).is_empty());
+}
+
+#[test]
+fn the_active_target_is_judged_by_its_contract_on_later_runs_without_starting_anything() {
+    let fixture = Fixture::new("ct-active", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "active");
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({
+            "baseline": ["core.service"],
+            "deferred": ["delivery-time.service"],
+        }),
+    );
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    assert_eq!(units.started().len(), 1);
+
+    units.set("core.service", "failed");
+    // The unchanged-publication fast path (receive.rs) reuses a passed check within a boot; a
+    // reboot, a changed config or a missing record sends the next run through the full gate.
+    fs::remove_file(state_dir(&config).join("converged-nixos.json")).unwrap();
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::HealthCheckFailed);
+            assert!(detail.contains("core.service"), "{detail}");
+        }
+        other => panic!("want a failed gate on the active target, got {other:?}"),
+    }
+    assert!(
+        lines(&rollbacks).is_empty(),
+        "no activation this run, so no rollback"
+    );
+    assert_eq!(
+        units.started().len(),
+        1,
+        "deferred units are started after an activation only"
+    );
+}

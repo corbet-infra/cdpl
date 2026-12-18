@@ -56,6 +56,20 @@ result from the journal; stopping the receiver stops only the waiting. `activati
 switch left work behind) that makes the receiver complete such a switch before it accepts any target. Without either option the
 receiver spawns `activate` itself, as before, and still journals.
 
+### The gate judges the activation, not the machine
+
+A target's shipped receiver config may carry a `contract` next to `healthGate`. After the gate commands pass, the receiver
+checks it: `mounts` must be mounted (`/proc/self/mountinfo`), every unit in `services` (state `active` or `inactive`),
+`mustReturn` (stopped on the way, must be back) and `baseline` (indispensable whatever changed) is asked its state through
+`stateCommand`, every `readiness` command must exit zero, and the generation about to run must still be able to read a
+signed publication from its own sources (a machine that cannot receive its next target cannot be repaired). A failed
+required fact fails the gate; a probe that cannot run makes it unavailable (no rollback, as for a broken `healthGate`
+command). Everything else is only reported, in the log and in `contract-<plane>.json`: units that failed outside the
+contract (`failedCommand`), and `deferred` units, which depend on something the activation restarts and are started with
+`startCommand` only once the rest holds, each reporting its own result. With `activation.selectedExitCodes` (NixOS: `[4]`),
+a switch that selected the target but reported failed jobs goes on to the contract instead of being rolled back, for targets
+that declare one; without a contract nothing changes.
+
 ### Rollback is conditional
 
 Going back is only safe while the old software can still run against the state the new one touched. A release can say where

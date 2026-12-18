@@ -48,6 +48,13 @@ pub struct ActivationAdapter {
     /// receiver completes such a switch before it accepts any target.
     #[serde(default)]
     pub pending: Option<String>,
+    /// Exit codes of `activate` that mean "the target is selected, but some jobs failed" (on
+    /// NixOS: 4 from `switch-to-configuration`). With a target that declares a contract
+    /// (`contract.rs`) such an exit is not the end of the run: the machine is judged by the
+    /// contract, which names what must be true, instead of being rolled back because of any unit
+    /// that failed. Without a contract these codes change nothing.
+    #[serde(default)]
+    pub selected_exit_codes: Vec<i32>,
 }
 
 #[derive(Debug)]
@@ -376,6 +383,30 @@ pub fn run_health_gate(commands: &[String]) -> HealthGateOutcome {
     HealthGateOutcome::Passed
 }
 
+/// Runs a command line with extra arguments and returns its trimmed standard output. The exit
+/// status is NOT judged: probes such as `systemctl is-active` print the state and exit non-zero
+/// for every state but one. Output that is empty is an error (the question was not answered), and
+/// so is a command that cannot be run.
+pub fn capture_with_arguments(command: &str, arguments: &[&str]) -> Result<String, String> {
+    let argv = tokenize(command)?;
+    let (bin, base_args) = argv
+        .split_first()
+        .ok_or_else(|| "empty command".to_string())?;
+    let output = Command::new(bin)
+        .args(base_args)
+        .args(arguments)
+        .output()
+        .map_err(|e| format!("could not run {:?}: {}", command, e))?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        return Err(format!(
+            "{:?} printed nothing (exit {})",
+            command, output.status
+        ));
+    }
+    Ok(text)
+}
+
 /// Runs a probe command: `Ok(true)` when it exits zero, `Ok(false)` when it exits non-zero,
 /// `Err` when it could not be run at all.
 pub fn probe(cmd: &str) -> Result<bool, String> {
@@ -532,6 +563,7 @@ mod tests {
             preflight: None,
             supervisor: None,
             pending: None,
+            selected_exit_codes: Vec::new(),
         };
         let attempt = activate(&adapter, "target-path").expect("activate should run");
         assert!(
@@ -560,6 +592,7 @@ mod tests {
             preflight: None,
             supervisor: None,
             pending: None,
+            selected_exit_codes: Vec::new(),
         };
         let attempt = activate(&adapter, "new-path").expect("activate should run");
         assert!(!attempt.became);
@@ -576,6 +609,7 @@ mod tests {
             preflight: None,
             supervisor: None,
             pending: None,
+            selected_exit_codes: Vec::new(),
         };
         let attempt = activate(&adapter, "target-path").expect("activate should run");
         assert!(attempt.succeeded());
@@ -619,6 +653,7 @@ mod tests {
             preflight: None,
             supervisor: None,
             pending: None,
+            selected_exit_codes: Vec::new(),
         };
         let err = current_path(&adapter).unwrap_err();
         assert!(matches!(err, AdapterError::EmptyOutput(_)));
@@ -659,6 +694,7 @@ mod tests {
             preflight: None,
             supervisor: None,
             pending: None,
+            selected_exit_codes: Vec::new(),
         };
         assert!(matches!(rollback(&adapter, "previous-path"), Ok(None)));
     }

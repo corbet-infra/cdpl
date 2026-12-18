@@ -99,7 +99,7 @@ pub struct ReceiverConfig {
     pub hold_while: Option<String>,
     pub activation: activate::ActivationAdapter,
     /// This generation's own health gate. A run never judges a closure by it: every closure is
-    /// judged by the gate it ships (`resolve_shipped_gate`), which for the generation that
+    /// judged by the gate it ships (`resolve_shipped`), which for the generation that
     /// rendered this file is this same list.
     #[serde(default)]
     pub health_gate: Vec<String>,
@@ -403,7 +403,7 @@ pub trait Env {
     /// The receiver config the closure `target` carries for itself, at its backend's fixed
     /// place (`shipped_config_path`): `Ok(None)` when the closure carries no such file, an
     /// error when the file exists but cannot be read. Asked only of a closure that is present
-    /// (realized or already current); `resolve_shipped_gate` interprets the text.
+    /// (realized or already current); `resolve_shipped` interprets the text.
     fn shipped_config(&self, cfg: &ReceiverConfig, target: &str) -> Result<Option<String>, String>;
     /// UNIX seconds, for the metrics timestamp. Injected so a test can pin it.
     fn now_unix(&self) -> u64;
@@ -590,39 +590,33 @@ fn read_shipped_config(backend: Backend, target: &str) -> Result<Option<String>,
     }
 }
 
-/// The health gate the closure `target` ships for this plane: the `healthGate` of its own
-/// rendered receiver config, never this process's. The process running now was started by the
-/// PREVIOUS generation's unit with that generation's config; judging a new closure by that
-/// gate rejects every target that removes or renames a gated service (a target
-/// removing one service failed the old gate's probes for it, rolled back and stayed pinned). The gate's commands are store paths inside the target's own closure, so
-/// they are present once the target is realized and mean the same thing before and after the
-/// switch.
-///
-/// Fails closed: a closure without the file, a file that does not parse, one without a
-/// `healthGate` key or one written for another plane is an error, never an empty gate. An
-/// explicitly empty `healthGate` is a declared gate and passes vacuously, as it always has.
-fn resolve_shipped_gate(
-    cfg: &ReceiverConfig,
-    env: &dyn Env,
-    target: &str,
-) -> Result<Vec<String>, String> {
-    Ok(resolve_shipped(cfg, env, target)?.gate)
-}
-
 /// What a closure says about how it is to be judged: its gate commands and, when it declares
 /// one, its contract (`contract.rs`).
 struct Shipped {
     gate: Vec<String>,
     contract: Option<Contract>,
+    /// Where the TARGET's own receiver reads its publication from, when its config says: the
+    /// contract's repair check asks whether the generation being activated can still read one.
+    manifest: Option<ManifestConfig>,
 }
 
-/// `resolve_shipped_gate` with the contract as well.
+/// How the closure `target` is to be judged: the `healthGate` and the contract of ITS OWN rendered
+/// receiver config, never this process's. The process running now was started by the PREVIOUS
+/// generation's unit with that generation's config; judging a new closure by that gate rejects
+/// every target that removes or renames a gated service (a target removing one service failed the
+/// old gate's probes for it, rolled back and stayed pinned). The gate's commands are store paths
+/// inside the target's own closure, so they are present once the target is realized and mean the
+/// same thing before and after the switch.
+///
+/// Fails closed: a closure without the file, a file that does not parse, one without a
+/// `healthGate` key or one written for another plane is an error, never an empty gate. An
+/// explicitly empty `healthGate` is a declared gate and passes vacuously, as it always has.
 fn resolve_shipped(cfg: &ReceiverConfig, env: &dyn Env, target: &str) -> Result<Shipped, String> {
     let shipped = env.shipped_config(cfg, target)?;
     judge_shipped(cfg, target, shipped)
 }
 
-/// `resolve_shipped_gate` once the file has been read (`None`: the closure carries none).
+/// `resolve_shipped` once the file has been read (`None`: the closure carries none).
 #[cfg(test)]
 fn shipped_gate(
     cfg: &ReceiverConfig,
@@ -646,6 +640,8 @@ fn judge_shipped(
         health_gate: Vec<String>,
         #[serde(default)]
         contract: Option<Contract>,
+        #[serde(default)]
+        manifest: Option<ManifestConfig>,
     }
 
     let place = shipped_config_path(cfg.plane.backend);
@@ -677,6 +673,7 @@ fn judge_shipped(
     Ok(Shipped {
         gate: shipped.health_gate,
         contract: shipped.contract,
+        manifest: shipped.manifest,
     })
 }
 
@@ -1437,6 +1434,25 @@ fn attempt_activation(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal) -> 
 
     match result {
         Ok(attempt) if attempt.succeeded() => AttemptResult::Succeeded,
+        // The target is selected and the backend says only that some jobs failed (an exit code
+        // the adapter lists in `selectedExitCodes`), and the target carries a contract that says
+        // what must be true of the machine: the contract judges, not the failure of whichever
+        // unit happened to be among the jobs.
+        Ok(attempt)
+            if tx.contract
+                && attempt.became
+                && attempt
+                    .raw
+                    .exit_code()
+                    .is_some_and(|code| cfg.activation.selected_exit_codes.contains(&code)) =>
+        {
+            eprintln!(
+                "nixdeploy: receive: the activation of {:?} {} after selecting it; the target's \
+                 contract decides whether the machine is healthy",
+                tx.target, attempt.raw
+            );
+            AttemptResult::Succeeded
+        }
         Ok(attempt) => {
             let detail = format!(
                 "activate command {}, currentPath afterward is {:?}, want {:?}; activation \
@@ -1878,6 +1894,137 @@ fn converge(
     converge_following(cfg, env, measured, config_digest, true)
 }
 
+/// Where a gate runs: right after an activation, or on a target that was already active.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateStage {
+    /// This run just activated the target: the contract is judged in full, including that the
+    /// generation now running can still read a signed publication, and deferred units are
+    /// started.
+    AfterActivation,
+    /// The target was active when the run began: the contract is judged again, but nothing is
+    /// started and the publication this very run just read is the repair check.
+    AlreadyActive,
+}
+
+fn own_hostname(cfg: &ReceiverConfig, env: &dyn Env) -> Result<String, String> {
+    match cfg.host_key.as_ref() {
+        Some(key) => Ok(key.clone()),
+        None => env.hostname(),
+    }
+}
+
+/// The receiver's own answer to "could this machine still receive its next target?": a signed
+/// publication can be read and verified from the sources the generation being judged will use.
+fn check_repair(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    hostname: &Result<String, String>,
+    shipped: &Shipped,
+) -> Result<(), String> {
+    let hostname = hostname.clone()?;
+    let (sources, key) = match &shipped.manifest {
+        Some(manifest) if !manifest.effective_sources().is_empty() => {
+            (manifest.effective_sources(), manifest.public_key.clone())
+        }
+        _ => (
+            cfg.manifest.effective_sources(),
+            cfg.manifest.public_key.clone(),
+        ),
+    };
+    manifest::fetch_and_verify_any(env.fetcher(), &sources, &key, &hostname, &cfg.plane.name)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn contract_verdict_path(cfg: &ReceiverConfig) -> PathBuf {
+    cfg.state_directory
+        .join(format!("contract-{}.json", cfg.plane.name))
+}
+
+/// What the last judgement of a contract found, for whoever wants to know why a gate passed or
+/// failed and what was reported on the way. Reporting only: failing to write it changes nothing.
+fn record_contract_verdict(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    target: &str,
+    verdict: &crate::contract::Verdict,
+) {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Record<'a> {
+        version: u32,
+        plane: &'a str,
+        target: &'a str,
+        recorded_at: u64,
+        #[serde(flatten)]
+        verdict: &'a crate::contract::Verdict,
+    }
+    let record = Record {
+        version: 1,
+        plane: &cfg.plane.name,
+        target,
+        recorded_at: env.now_unix(),
+        verdict,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&record).expect("a verdict serializes");
+    bytes.push(b'\n');
+    let path = contract_verdict_path(cfg);
+    if let Err(error) = atomicfile::write_atomic(&path, &bytes, 0o644) {
+        eprintln!(
+            "nixdeploy: receive: could not record the contract verdict in {}: {}",
+            path.display(),
+            error
+        );
+    }
+}
+
+/// The whole gate of a target: its health-gate commands, then its contract when it declares one.
+/// A failed required fact fails the gate; a probe that could not run makes it unavailable; the
+/// rest (units that failed outside the contract, deferred units that report their own failure)
+/// is written to the log and to `contract-<plane>.json` and never fails it.
+fn run_gate(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    hostname: &Result<String, String>,
+    shipped: &Shipped,
+    target: &str,
+    stage: GateStage,
+) -> activate::HealthGateOutcome {
+    match activate::run_health_gate(&shipped.gate) {
+        activate::HealthGateOutcome::Passed => {}
+        other => return other,
+    }
+    let Some(contract) = &shipped.contract else {
+        return activate::HealthGateOutcome::Passed;
+    };
+    let mut contract = contract.clone();
+    let repair = match stage {
+        GateStage::AfterActivation => Some(check_repair(cfg, env, hostname, shipped)),
+        GateStage::AlreadyActive => {
+            contract.deferred.clear();
+            None
+        }
+    };
+    let verdict = crate::contract::judge(&contract, repair);
+    record_contract_verdict(cfg, env, target, &verdict);
+    for note in &verdict.notes {
+        eprintln!("nixdeploy: receive: contract: {}", note);
+    }
+    if !verdict.fatal.is_empty() {
+        activate::HealthGateOutcome::Failed {
+            command: "contract".to_string(),
+            detail: verdict.fatal.join("; "),
+        }
+    } else if !verdict.unavailable.is_empty() {
+        activate::HealthGateOutcome::Unavailable {
+            command: "contract".to_string(),
+            detail: verdict.unavailable.join("; "),
+        }
+    } else {
+        activate::HealthGateOutcome::Passed
+    }
+}
+
 /// Finishes what an earlier run (or an earlier boot) left unfinished.
 ///
 /// `Ok(())` means there is nothing unfinished any more and the run may go on to read the
@@ -1981,7 +2128,16 @@ fn finish_transition(
             detail
         );
     }
-    match activate::run_health_gate(&shipped.gate) {
+    let hostname = own_hostname(cfg, env);
+    let target = tx.target.clone();
+    match run_gate(
+        cfg,
+        env,
+        &hostname,
+        shipped,
+        &target,
+        GateStage::AfterActivation,
+    ) {
         activate::HealthGateOutcome::Passed => {
             close_transition(cfg, env, tx, Phase::Completed);
             Ok(())
@@ -2115,6 +2271,7 @@ fn complete_pending_switch(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Ou
     if let Some(contract) = &shipped.contract {
         tx.expected_mounts = contract.mounts.clone();
         tx.must_return = contract.must_return.clone();
+        tx.contract = true;
     }
     match attempt_activation(cfg, env, &mut tx) {
         AttemptResult::Succeeded => finish_transition(cfg, env, &mut tx, &shipped),
@@ -2285,8 +2442,8 @@ fn converge_following(
         // was started with: a long-lived watcher keeps the config of the generation that
         // started it across the switches it performs. A gate that cannot be resolved is a
         // probe that cannot run, and leaves the active closure unverified.
-        let gate = match resolve_shipped_gate(cfg, env, &current) {
-            Ok(gate) => gate,
+        let shipped = match resolve_shipped(cfg, env, &current) {
+            Ok(shipped) => shipped,
             Err(detail) => {
                 return Outcome::Failed {
                     stage: Stage::HealthCheckUnavailable,
@@ -2298,7 +2455,14 @@ fn converge_following(
                 }
             }
         };
-        match activate::run_health_gate(&gate) {
+        match run_gate(
+            cfg,
+            env,
+            &Ok(hostname.clone()),
+            &shipped,
+            &current,
+            GateStage::AlreadyActive,
+        ) {
             activate::HealthGateOutcome::Passed => {}
             activate::HealthGateOutcome::Unavailable { command, detail } => {
                 return Outcome::Failed {
@@ -2454,6 +2618,7 @@ fn converge_following(
     if let Some(contract) = &target_shipped.contract {
         tx.expected_mounts = contract.mounts.clone();
         tx.must_return = contract.must_return.clone();
+        tx.contract = true;
     }
     if let Some(declaration) = &target.transition {
         tx.no_return_from = Some(declaration.no_return_from);
@@ -2490,7 +2655,14 @@ fn converge_following(
             detail
         );
     }
-    match activate::run_health_gate(&target_shipped.gate) {
+    match run_gate(
+        cfg,
+        env,
+        &Ok(hostname.clone()),
+        &target_shipped,
+        &target.store_path,
+        GateStage::AfterActivation,
+    ) {
         activate::HealthGateOutcome::Passed => {
             close_transition(cfg, env, &mut tx, Phase::Completed);
             if rejected.is_some() {

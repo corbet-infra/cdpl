@@ -101,6 +101,9 @@ pub struct Journal {
     /// target's declaration when the transition was decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_return_from: Option<NoReturnPoint>,
+    /// Whether the target declares a contract (`contract.rs`).
+    #[serde(default)]
+    pub contract: bool,
     /// Whether the machine has been judged at least once (the switch ended with the target
     /// selected and the gate was reached): the `gate` no-return point.
     #[serde(default)]
@@ -148,6 +151,7 @@ impl Journal {
             observed_path: None,
             attempts: 0,
             no_return_from: None,
+            contract: false,
             reached_gate: false,
             needs: None,
             detail: None,

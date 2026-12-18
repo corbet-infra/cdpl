@@ -132,7 +132,7 @@ pub(crate) struct TestEnv {
     /// The receiver config each fake closure carries for itself (`Some(text)`, or `None`: the
     /// closure carries none). A closure not listed ships the receiving config's own plane and
     /// health gate -- the ordinary publication, which does not change the gate.
-    shipped: RefCell<HashMap<String, Option<String>>>,
+    pub(crate) shipped: RefCell<HashMap<String, Option<String>>>,
     /// Every closure whose shipped config the receiver asked for.
     shipped_reads: RefCell<Vec<String>>,
 }
