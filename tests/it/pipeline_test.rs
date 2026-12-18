@@ -2318,7 +2318,13 @@ fn an_already_current_closure_is_judged_by_its_own_gate() {
             rev: NEW_PATH.to_string()
         }
     );
-    assert_eq!(*env.shipped_reads.borrow(), vec![NEW_PATH.to_string()]);
+    // Only the closure that is current is ever read (the floor reconciliation reads it once more).
+    let reads = env.shipped_reads.borrow();
+    assert!(
+        !reads.is_empty() && reads.iter().all(|r| r == NEW_PATH),
+        "{reads:?}"
+    );
+    drop(reads);
 
     // Its gate cannot be resolved: unverified, never green, and nothing is changed.
     let fixture = Fixture::new("gate-current-absent", None);

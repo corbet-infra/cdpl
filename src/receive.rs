@@ -2304,6 +2304,9 @@ fn converge(
     if let Err(outcome) = resume_transition(cfg, env) {
         return outcome;
     }
+    if let Err(outcome) = reconcile_floor(cfg, env) {
+        return outcome;
+    }
     converge_following(cfg, env, measured, config_digest, true)
 }
 
@@ -2346,6 +2349,68 @@ fn check_floor(cfg: &ReceiverConfig, closure: &str, shipped: &Shipped) -> Result
         });
     }
     Ok(())
+}
+
+/// The floor must not be able to disappear or go back unnoticed. It is a file in the state
+/// directory, and a state directory can be restored from a backup or deleted. Two independent
+/// witnesses say what the floor must be at least: the state epoch of the closure the machine runs
+/// NOW (it is running on state of that epoch), and the epoch of an unfinished transition that has
+/// crossed its point of no return. When either is higher than the floor file says, the file is
+/// lost, restored from before, or was never raised (an operator switched by hand): it is raised
+/// to that and the run FAILS with stage `floor`, so it is seen. The floor is never lowered here.
+fn reconcile_floor(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Outcome> {
+    let witness_from_journal = match transition::load(cfg) {
+        Ok(Some(tx)) if tx.phase.is_unfinished() && tx.past_no_return() => tx
+            .state_epoch
+            .map(|e| (e, format!("the unfinished transition to {:?}", tx.target))),
+        _ => None,
+    };
+    let witness_from_closure = activate::current_path(&cfg.activation)
+        .ok()
+        .and_then(|current| {
+            resolve_shipped(cfg, env, &current).ok().map(|shipped| {
+                (
+                    closure_epoch(&shipped),
+                    format!("the running closure {:?}", current),
+                )
+            })
+        });
+    let Some((epoch, who)) = [witness_from_journal, witness_from_closure]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(epoch, _)| *epoch)
+    else {
+        return Ok(());
+    };
+    let recorded = transition::load_floor(cfg)
+        .map_err(|detail| Outcome::Failed {
+            stage: Stage::State,
+            detail,
+        })?
+        .map(|floor| floor.epoch);
+    if epoch == 0 || recorded.is_some_and(|recorded| recorded >= epoch) {
+        return Ok(());
+    }
+    transition::store_floor(cfg, epoch, &who, env.now_unix()).map_err(|detail| {
+        Outcome::Failed {
+            stage: Stage::State,
+            detail,
+        }
+    })?;
+    Err(Outcome::Failed {
+        stage: Stage::Floor,
+        detail: format!(
+            "the floor of this plane is {}, but {} is at state epoch {}: the floor record was \
+             lost, restored from an older copy, or never raised (a switch made by hand). It has \
+             been raised to {} and nothing else was done in this run; the next run goes on. \
+             Check why ({})",
+            recorded.map_or("missing".to_string(), |r| r.to_string()),
+            who,
+            epoch,
+            epoch,
+            transition::floor_path(cfg).display()
+        ),
+    })
 }
 
 /// Whether `closure` may be put on this machine at all, for ANY activation: a new target, a

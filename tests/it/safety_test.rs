@@ -2360,3 +2360,74 @@ fn a_stale_journal_whose_target_is_below_the_floor_is_not_resumed() {
         lines(&log)
     );
 }
+
+// ---- delta review: a lost or restored floor is loud ----
+
+#[test]
+fn a_lost_floor_is_noticed_raised_again_and_reported_not_silently_healed() {
+    let fixture = Fixture::new("dr-floor-lost", None);
+    let config = fixture.config(Some(10_000), None, false);
+    let env = fixture.env(None);
+    // The machine runs X (epoch 2) and its floor file is gone (a state directory restored from a
+    // backup that predates the transition, or deleted by hand).
+    fs::write(&fixture.state, NEW_PATH).unwrap();
+    declare(
+        &env,
+        NEW_PATH,
+        Some(serde_json::json!({ "stateEpoch": 2, "noReturnFrom": "switch" })),
+    );
+    assert_eq!(floor_epoch(&config), None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::Floor, "{detail}");
+            assert!(detail.contains("floor"), "{detail}");
+        }
+        other => panic!("a lost floor must fail the run loudly, got {other:?}"),
+    }
+    assert_eq!(
+        floor_epoch(&config),
+        Some(2),
+        "raised again from what the machine runs"
+    );
+    // The next run is ordinary.
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::AlreadyCurrent { .. }
+    ));
+}
+
+#[test]
+fn a_restored_older_floor_is_noticed_and_never_lowered() {
+    let fixture = Fixture::new("dr-floor-old", None);
+    let config = fixture.config(Some(10_000), None, false);
+    let env = fixture.env(None);
+    fs::write(&fixture.state, NEW_PATH).unwrap();
+    declare(
+        &env,
+        NEW_PATH,
+        Some(serde_json::json!({ "stateEpoch": 3, "noReturnFrom": "switch" })),
+    );
+    set_floor(&config, 1); // an older copy
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Failed {
+                stage: Stage::Floor,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(floor_epoch(&config), Some(3));
+
+    // And a floor higher than the closure's epoch is left alone (never lowered by a run).
+    set_floor(&config, 5);
+    let _ = nixdeploy::receive::run_with(&config, &env);
+    assert_eq!(floor_epoch(&config), Some(5));
+}
