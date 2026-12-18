@@ -5,7 +5,7 @@ queue directory, runs `nixdeploy promote` (the configured release runtime) and r
 nixdeploy has written a durable terminal result. Recovery verifies the signed promotion journal; it never replays queue
 entries. It builds and evaluates nothing. Python 3 standard library only; settings are environment variables
 (`NIXDEPLOY_PUBLISH_QUEUE`, `NIXDEPLOY_PUBLISH_STATE`, `NIXDEPLOY_MANIFEST_SIGNING_KEY`, `NIXDEPLOY_STORE_ROOT`,
-`NIXDEPLOY_RUNTIME`, `NIXDEPLOY_RUNTIME_INTERPRETER`, `NIXDEPLOY_PUBLISH_WATCH_SECONDS`, `NIXDEPLOY_PUBLISH_WATCH_INTERVAL`).
+`NIXDEPLOY_RUNTIME`, `NIXDEPLOY_RUNTIME_INTERPRETER`, `NIXDEPLOY_PUBLISH_WATCH_SECONDS`, `NIXDEPLOY_PUBLISH_WATCH_INTERVAL`, `NIXDEPLOY_PUBLISH_POINTER` = `1` puts the origin in pointer mode: a rising generation and the predecessor in the signed channel, see the repository README).
 
 `nixdeploy-publication.sh` is the build side of the same contract: POSIX sh + jq functions that record built artifacts
 into a targets file and write the request descriptor the worker reads. The mapping from short build selectors to the

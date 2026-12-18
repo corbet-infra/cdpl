@@ -36,6 +36,7 @@ case "$command" in
       case "$1" in
         --result) result=$2; shift 2 ;;
         --request-id) request=$2; shift 2 ;;
+        --pointer) shift ;;
         --targets|--origin|--expected-base|--signing-key-file|--published-at|--host|--plane) shift 2 ;;
         *) echo "unexpected fake nixdeploy argument $1" >&2; exit 92 ;;
       esac
@@ -103,6 +104,14 @@ run_publisher
 jq -e '.outcome.status == "superseded"' "$state/results/$second.json" >/dev/null
 [ ! -e "$queue/$second.json" ]
 grep -q -- '--host host-a --plane system-manager' "$log"
+
+# Pointer mode is an explicit setting, off by default.
+grep -q -- '--pointer' "$log" && { echo "pointer mode was on without NIXDEPLOY_PUBLISH_POINTER" >&2; exit 1; }
+third=$(write_request sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+  2026-08-12T09:30:00Z '' '')
+( NIXDEPLOY_PUBLISH_POINTER=1; export NIXDEPLOY_PUBLISH_POINTER; run_publisher )
+grep -q -- '--pointer' "$log"
+[ ! -e "$queue/$third.json" ]
 
 # Reusing a content ID for changed request bytes is rejected before promotion.
 bad="$queue/$first.json"

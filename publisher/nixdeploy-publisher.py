@@ -38,6 +38,9 @@ RESULTS_DIR = STATE_DIR / "results"
 # After the first pass, keep watching the queue this long and publish a new request within
 # WATCH_INTERVAL seconds of its arrival instead of at the next scheduled run (the CronJob starts one
 # run per minute; 0 = one pass, as before). Each pass is the same transaction as the first.
+# Pointer mode (`nixdeploy promote --pointer`): the stable channel carries a rising generation and the
+# predecessor. Off unless asked for; receivers must understand pointers before it is turned on.
+POINTER = os.environ.get("NIXDEPLOY_PUBLISH_POINTER", "") not in ("", "0")
 WATCH_SECONDS = float(os.environ.get("NIXDEPLOY_PUBLISH_WATCH_SECONDS", "0"))
 WATCH_INTERVAL = float(os.environ.get("NIXDEPLOY_PUBLISH_WATCH_INTERVAL", "2"))
 MAX_DESCRIPTOR_BYTES = 1024 * 1024
@@ -258,6 +261,8 @@ def release_request(descriptor: dict[str, Any]) -> str:
             argv.extend(["--host", host])
         for plane in descriptor["planes"]:
             argv.extend(["--plane", plane])
+        if POINTER:
+            argv.append("--pointer")
         run_runtime(*argv)
         result = load_terminal_result(descriptor, result_path)
 
