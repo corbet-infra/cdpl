@@ -64,8 +64,7 @@ checks it: `mounts` must be mounted (`/proc/self/mountinfo`), every unit in `ser
 `stateCommand`, every `readiness` command must exit zero, and the generation about to run must still be able to read a
 signed publication from its own sources (a machine that cannot receive its next target cannot be repaired). A failed
 required fact fails the gate; a probe that cannot run makes it unavailable (no rollback, as for a broken `healthGate`
-command). Everything else is only reported, in the log and in `contract-<plane>.json`: units that failed outside the
-contract (`failedCommand`), and `deferred` units, which depend on something the activation restarts and are started with
+command). A unit that is failed after the switch and was not failed before it (`failedCommand`, snapshotted when the transition is decided) is a failure of THAT switch and fails the gate, unless the contract names it or lists it as `informational` or `deferred`. Everything else is only reported, in the log, in `contract-<plane>.json` and in the metric `nixdeploy_contract_notes`: failures that were already there, and `deferred` units, which depend on something the activation restarts and are started with
 `startCommand` only once the rest holds, each reporting its own result. With `activation.selectedExitCodes` (NixOS: `[4]`),
 a switch that selected the target but reported failed jobs goes on to the contract instead of being rolled back, for targets
 that declare one; without a contract nothing changes.

@@ -1671,3 +1671,118 @@ fn in_pointer_mode_a_stale_first_source_falls_through_instead_of_halting_converg
         "a stale source must not stop the run: {outcome:?}"
     );
 }
+
+// B6: units the switch itself failed are fatal unless the contract says otherwise
+
+/// The contract world, but the activation also fails `unit` (appends it to the failed listing),
+/// as a switch that breaks a service outside the contract does.
+fn breaking_world(
+    fixture: &Fixture,
+    env: &crate::pipeline_test::TestEnv,
+    units: &Units,
+    contract: serde_json::Value,
+    breaks: &str,
+) -> (PathBuf, PathBuf) {
+    let (config, rollbacks) = contract_world(fixture, env, units, contract);
+    let failed = units.dir.join("failed");
+    patch_config(&config, |doc| {
+        let activate = doc["activation"]["activate"].as_str().unwrap().to_string();
+        let activate = activate.replacen(
+            " exit 4",
+            &format!(
+                " echo \"{breaks} loaded failed failed\" >> {}; exit 4",
+                failed.display()
+            ),
+            1,
+        );
+        doc["activation"]["activate"] = activate.into();
+    });
+    (config, rollbacks)
+}
+
+#[test]
+fn a_unit_the_switch_broke_outside_the_contract_is_fatal() {
+    let fixture = Fixture::new("b6-new-failure", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "active");
+    let env = fixture.env(None);
+    let (config, rollbacks) = breaking_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "baseline": ["core.service"] }),
+        "proxy.service",
+    );
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::HealthCheckFailed, "{detail}");
+            assert!(detail.contains("proxy.service"), "{detail}");
+            assert!(detail.contains("failed during the activation"), "{detail}");
+        }
+        other => panic!("want a failed gate, got {other:?}"),
+    }
+    assert!(
+        !lines(&rollbacks).is_empty(),
+        "the failure is the switch's: rolled back"
+    );
+}
+
+#[test]
+fn a_broken_unit_declared_deferred_or_informational_is_reported_not_fatal() {
+    for (tag, field) in [("deferred", "deferred"), ("informational", "informational")] {
+        let fixture = Fixture::new(&format!("b6-{tag}"), None);
+        let units = Units::new(&fixture);
+        units.set("core.service", "active");
+        let env = fixture.env(None);
+        let (config, rollbacks) = breaking_world(
+            &fixture,
+            &env,
+            &units,
+            serde_json::json!({ "baseline": ["core.service"], field: ["proxy.service"] }),
+            "proxy.service",
+        );
+
+        let outcome = nixdeploy::receive::run_with(&config, &env);
+
+        assert!(
+            matches!(outcome, Outcome::Converged { .. }),
+            "{tag}: {outcome:?}"
+        );
+        assert!(lines(&rollbacks).is_empty());
+    }
+}
+
+#[test]
+fn a_contract_run_with_notes_is_visible_in_the_metrics() {
+    let fixture = Fixture::new("b6-metrics", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "active");
+    units.fail("old-unrelated.service loaded failed failed\n");
+    let env = fixture.env(None);
+    let (config, _rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "baseline": ["core.service"] }),
+    );
+    patch_config(&config, |doc| {
+        doc["metrics"] =
+            serde_json::json!({ "textfile": fixture.textfile().display().to_string() });
+    });
+
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+
+    assert!(
+        fixture
+            .metrics_text()
+            .contains("nixdeploy_contract_notes 1\n"),
+        "a converged run with notes must be its own alertable series:\n{}",
+        fixture.metrics_text()
+    );
+}

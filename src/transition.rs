@@ -111,6 +111,11 @@ pub struct Journal {
     /// target's declaration when the transition was decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_return_from: Option<NoReturnPoint>,
+    /// The machine's failed units as they were when the transition was decided (the contract's
+    /// `failedCommand`), so that a unit the switch itself broke can be told from one that was
+    /// already failing. `None`: no contract, no command, or the command could not be asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_before: Option<Vec<String>>,
     /// Whether the target declares a contract (`contract.rs`).
     #[serde(default)]
     pub contract: bool,
@@ -162,6 +167,7 @@ impl Journal {
             observed_path: None,
             attempts: 0,
             no_return_from: None,
+            failed_before: None,
             contract: false,
             reached_gate: false,
             needs: None,

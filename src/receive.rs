@@ -705,6 +705,8 @@ struct Measured {
     pointer: Option<crate::release::PointerIdentity>,
     /// The pointer was refused as a replay: an older generation than the newest accepted.
     replayed: bool,
+    /// UNIX seconds when this run began: a contract verdict recorded before it is not this run's.
+    started_at: u64,
 }
 
 /// A run against the real world.
@@ -763,6 +765,7 @@ pub fn run_with(config_path: &Path, env: &dyn Env) -> Outcome {
         }
     };
     let mut measured = Measured {
+        started_at: env.now_unix(),
         ceiling: cfg.max_inplace_delta_bytes,
         reimage_owed: owed.is_some(),
         ..Measured::default()
@@ -799,6 +802,7 @@ fn report(cfg: &ReceiverConfig, env: &dyn Env, outcome: &Outcome, measured: &Mea
             delta_bytes: measured.delta_bytes,
             ceiling: measured.ceiling,
             reimage_owed: measured.reimage_owed,
+            contract_notes: contract_notes_of_this_run(cfg, measured),
             timestamp: env.now_unix(),
         },
     );
@@ -2233,6 +2237,25 @@ fn check_repair(
         .map_err(|e| e.to_string())
 }
 
+/// The number of notes the contract verdict of THIS run holds (the file is rewritten whenever a
+/// contract is judged, so a verdict older than the run is not this run's).
+fn contract_notes_of_this_run(cfg: &ReceiverConfig, measured: &Measured) -> u32 {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Seen {
+        recorded_at: u64,
+        #[serde(default)]
+        notes: Vec<String>,
+    }
+    fs::read(contract_verdict_path(cfg))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Seen>(&bytes).ok())
+        .filter(|seen| seen.recorded_at >= measured.started_at)
+        .map_or(0, |seen| {
+            u32::try_from(seen.notes.len()).unwrap_or(u32::MAX)
+        })
+}
+
 fn contract_verdict_path(cfg: &ReceiverConfig) -> PathBuf {
     cfg.state_directory
         .join(format!("contract-{}.json", cfg.plane.name))
@@ -2286,6 +2309,7 @@ fn run_gate(
     shipped: &Shipped,
     target: &str,
     stage: GateStage,
+    failed_before: Option<&[String]>,
 ) -> activate::HealthGateOutcome {
     match activate::run_health_gate(&shipped.gate) {
         activate::HealthGateOutcome::Passed => {}
@@ -2302,7 +2326,7 @@ fn run_gate(
             None
         }
     };
-    let verdict = crate::contract::judge(&contract, repair);
+    let verdict = crate::contract::judge(&contract, repair, failed_before);
     record_contract_verdict(cfg, env, target, &verdict);
     for note in &verdict.notes {
         eprintln!("nixdeploy: receive: contract: {}", note);
@@ -2487,6 +2511,7 @@ fn finish_transition(
         shipped,
         &target,
         GateStage::AfterActivation,
+        tx.failed_before.as_deref(),
     ) {
         activate::HealthGateOutcome::Passed => {
             close_transition(cfg, env, tx, Phase::Completed);
@@ -2638,6 +2663,7 @@ fn complete_pending_switch(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Ou
         tx.expected_mounts = contract.mounts.clone();
         tx.must_return = contract.must_return.clone();
         tx.contract = true;
+        tx.failed_before = crate::contract::failed_units(contract);
     }
     match attempt_activation(cfg, env, &mut tx) {
         AttemptResult::Succeeded => finish_transition(cfg, env, &mut tx, &shipped),
@@ -2828,6 +2854,7 @@ fn converge_following(
             &shipped,
             &current,
             GateStage::AlreadyActive,
+            None,
         ) {
             activate::HealthGateOutcome::Passed => {}
             activate::HealthGateOutcome::Unavailable { command, detail } => {
@@ -2985,6 +3012,7 @@ fn converge_following(
         tx.expected_mounts = contract.mounts.clone();
         tx.must_return = contract.must_return.clone();
         tx.contract = true;
+        tx.failed_before = crate::contract::failed_units(contract);
     }
     tx.pointer_generation = target.pointer.as_ref().map(|p| p.generation);
     if let Some(declaration) = &target.transition {
@@ -3029,6 +3057,7 @@ fn converge_following(
         &target_shipped,
         &target.store_path,
         GateStage::AfterActivation,
+        tx.failed_before.as_deref(),
     ) {
         activate::HealthGateOutcome::Passed => {
             close_transition(cfg, env, &mut tx, Phase::Completed);

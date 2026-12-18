@@ -73,6 +73,11 @@ pub struct Contract {
     /// Indispensable units that must be active whatever the change touched.
     #[serde(default)]
     pub baseline: Vec<String>,
+    /// Units whose failure during the activation is expected and only reported: a unit that is
+    /// known to fail while the switch runs, or one the operator decided not to judge. Anything
+    /// ELSE that the switch itself failed is fatal (see `judge`).
+    #[serde(default)]
+    pub informational: Vec<String>,
     /// Commands (an absolute path and fixed arguments, no shell) that must exit zero: readiness
     /// of what the activation changed.
     #[serde(default)]
@@ -118,9 +123,39 @@ impl Verdict {
 
 const MOUNTINFO: &str = "/proc/self/mountinfo";
 
+/// The names of the machine's failed units according to the contract's `failedCommand`: `None`
+/// when the contract has no such command or it could not be asked, `Some(empty)` when nothing is
+/// failed. Taken BEFORE a switch, it is what tells a unit the switch broke from one that was
+/// already failing.
+pub fn failed_units(contract: &Contract) -> Option<Vec<String>> {
+    let command = contract.failed_command.as_deref()?;
+    match activate::capture_with_arguments(command, &[]) {
+        Ok(listing) => Some(unit_names(&listing)),
+        Err(e) if e.contains("printed nothing") => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
+fn unit_names(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Judges `contract` against this machine. `repair` is the receiver's own answer to "can this
 /// machine still read a signed publication?" (`None`: not asked, `Some(Err(why))`: it cannot).
-pub fn judge(contract: &Contract, repair: Option<Result<(), String>>) -> Verdict {
+/// `failed_before` is `failed_units` as taken before the activation (`None`: no snapshot, as for a
+/// target that was already active): with it, a unit that is failed now and was not before is a
+/// failure of THIS switch and is fatal unless the contract names it (then its own state is
+/// judged) or declares it `deferred` or `informational`. Failures that were already there are
+/// only reported.
+pub fn judge(
+    contract: &Contract,
+    repair: Option<Result<(), String>>,
+    failed_before: Option<&[String]>,
+) -> Verdict {
     let mut verdict = Verdict::default();
 
     if !contract.mounts.is_empty() {
@@ -193,31 +228,54 @@ pub fn judge(contract: &Contract, repair: Option<Result<(), String>>) -> Verdict
     }
 
     if let Some(command) = contract.failed_command.as_deref() {
-        match activate::capture_with_arguments(command, &[]) {
-            Ok(listing) => {
+        // An empty listing is the healthy answer for a failed-units query: not an error.
+        let after = match activate::capture_with_arguments(command, &[]) {
+            Ok(listing) => Ok(unit_names(&listing)),
+            Err(e) if e.contains("printed nothing") => Ok(Vec::new()),
+            Err(e) => Err(e),
+        };
+        match after {
+            Err(e) if failed_before.is_some() => verdict.unavailable.push(format!(
+                "the failed units could not be listed after the activation: {}",
+                e
+            )),
+            Err(e) => verdict
+                .notes
+                .push(format!("the failed units could not be listed: {}", e)),
+            Ok(after) => {
                 let named: Vec<&String> = contract
                     .must_return
                     .iter()
                     .chain(&contract.baseline)
                     .chain(contract.services.iter().map(|s| &s.unit))
                     .collect();
-                let outside: Vec<&str> = listing
-                    .lines()
-                    .filter_map(|line| line.split_whitespace().next())
-                    .filter(|unit| !named.iter().any(|n| n.as_str() == *unit))
-                    .collect();
-                if !outside.is_empty() {
+                let excused = |unit: &str| {
+                    contract.deferred.iter().any(|u| u == unit)
+                        || contract.informational.iter().any(|u| u == unit)
+                };
+                let mut old_failures = Vec::new();
+                for unit in &after {
+                    if named.iter().any(|n| n.as_str() == unit) {
+                        continue; // judged by its own state above
+                    }
+                    let before = failed_before.is_some_and(|b| b.contains(unit));
+                    if failed_before.is_some() && !before && !excused(unit) {
+                        verdict.fatal.push(format!(
+                            "{} failed during the activation and the contract does not name it \
+                             (declare it deferred or informational if that is expected)",
+                            unit
+                        ));
+                    } else {
+                        old_failures.push(unit.as_str());
+                    }
+                }
+                if !old_failures.is_empty() {
                     verdict.notes.push(format!(
                         "failed units outside the contract (reported, not judged): {}",
-                        outside.join(", ")
+                        old_failures.join(", ")
                     ));
                 }
             }
-            // An empty listing is the healthy answer for a failed-units query: not an error.
-            Err(e) if e.contains("printed nothing") => {}
-            Err(e) => verdict
-                .notes
-                .push(format!("the failed units could not be listed: {}", e)),
         }
     }
 
@@ -330,13 +388,13 @@ mod tests {
             baseline: vec!["sshd.service".to_string()],
             ..Contract::default()
         };
-        let verdict = judge(&contract, None);
+        let verdict = judge(&contract, None, None);
         assert!(verdict.fatal.is_empty());
         assert_eq!(verdict.unavailable.len(), 1);
     }
 
     #[test]
     fn an_empty_contract_is_clean() {
-        assert!(judge(&Contract::default(), None).is_clean());
+        assert!(judge(&Contract::default(), None, None).is_clean());
     }
 }

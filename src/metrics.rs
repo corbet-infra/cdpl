@@ -108,6 +108,11 @@ pub struct RunReport<'a> {
     /// alert that catches both "no reimage command was configured" and "one was, and the
     /// machine never came back".
     pub reimage_owed: bool,
+    /// How many things the target's contract REPORTED on this run without failing it (units that
+    /// were already failing, deferred units that reported their own failure): a run that
+    /// converged with notes is not the same as one that converged cleanly, and this is the series
+    /// an alert is written against. 0 for a run that judged no contract.
+    pub contract_notes: u32,
     /// UNIX seconds. Passed in rather than read here so a test can pin it, and so every
     /// metric in one exposition carries the same instant.
     pub timestamp: u64,
@@ -190,6 +195,13 @@ pub fn render(report: &RunReport<'_>) -> String {
         u8::from(report.reimage_owed)
     );
 
+    out.push_str(
+        "# HELP nixdeploy_contract_notes Things this run's contract reported without failing the \
+         run. A run can converge with notes: alert on it staying above 0.\n",
+    );
+    out.push_str("# TYPE nixdeploy_contract_notes gauge\n");
+    let _ = writeln!(out, "nixdeploy_contract_notes {}", report.contract_notes);
+
     out
 }
 
@@ -267,6 +279,7 @@ mod tests {
             delta_bytes: None,
             ceiling: None,
             reimage_owed: false,
+            contract_notes: 0,
             timestamp: 1_700_000_000,
         }
     }
@@ -382,6 +395,7 @@ mod tests {
             delta_bytes: Some(900),
             ceiling: Some(500),
             reimage_owed: true,
+            contract_notes: 0,
             ..report(&outcome)
         });
         assert!(text.contains("nixdeploy_delta_bytes 900\n"), "{}", text);
@@ -414,6 +428,7 @@ mod tests {
             delta_bytes: Some(1),
             ceiling: Some(2),
             reimage_owed: true,
+            contract_notes: 0,
             ..report(&outcome)
         });
         assert!(text.ends_with('\n'), "exposition must end with a newline");
