@@ -2181,3 +2181,78 @@ fn the_first_generation_that_declares_a_contract_is_judged_by_it_even_from_one_w
     assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
     assert!(lines(&rollbacks).is_empty());
 }
+
+// VM finding (V14): a unit that is still activating when the switch returns
+
+/// Replaces the state command of the target's contract by one that answers `activating` for
+/// `activating_for` questions and `active` after.
+fn slow_unit(
+    fixture: &Fixture,
+    env: &crate::pipeline_test::TestEnv,
+    activating_for: u32,
+    settle: u64,
+) {
+    let counter = fixture.dir.join("asked");
+    let command = sh(&format!(
+        "n=$(cat {c} 2>/dev/null || echo 0); echo $((n+1)) > {c}; if [ $n -ge {k} ]; then echo active; else echo activating; fi",
+        c = counter.display(),
+        k = activating_for
+    ));
+    let mut shipped: serde_json::Value =
+        serde_json::from_str(env.shipped.borrow()[NEW_PATH].as_ref().unwrap()).unwrap();
+    shipped["contract"]["stateCommand"] = command.into();
+    shipped["contract"]["settleSeconds"] = settle.into();
+    env.shipped
+        .borrow_mut()
+        .insert(NEW_PATH.to_string(), Some(shipped.to_string()));
+}
+
+#[test]
+fn a_unit_that_is_still_activating_gets_a_bounded_settle_wait_before_it_is_judged() {
+    let fixture = Fixture::new("ct-settle", None);
+    let units = Units::new(&fixture);
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "mustReturn": ["slow.service"] }),
+    );
+    slow_unit(&fixture, &env, 2, 20);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(
+        lines(&rollbacks).is_empty(),
+        "a good change must not be rolled back for 15 more seconds"
+    );
+}
+
+#[test]
+fn a_unit_that_does_not_settle_in_time_still_fails_the_gate() {
+    let fixture = Fixture::new("ct-settle-never", None);
+    let units = Units::new(&fixture);
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "mustReturn": ["slow.service"] }),
+    );
+    slow_unit(&fixture, &env, 1_000_000, 1);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::HealthCheckFailed);
+            assert!(
+                detail.contains("slow.service must be active and is activating"),
+                "{detail}"
+            );
+        }
+        other => panic!("want a failed gate, got {other:?}"),
+    }
+    assert!(!lines(&rollbacks).is_empty());
+}

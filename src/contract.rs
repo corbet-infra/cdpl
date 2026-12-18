@@ -97,6 +97,12 @@ pub struct Contract {
     /// ones outside the contract are reported.
     #[serde(default)]
     pub failed_command: Option<String>,
+    /// How long, at most, a unit that is still `activating` (a slow start, an auto-restart
+    /// waiting out its delay) is given to become active before it is judged. One bound for the
+    /// whole judgement, not per unit. 0 judges at once. A good change must not be rolled back
+    /// because a unit needs fifteen more seconds.
+    #[serde(default = "default_settle_seconds")]
+    pub settle_seconds: u64,
     /// Where the mounts are read from. Defaults to `/proc/self/mountinfo`; a test points it at a
     /// file.
     #[serde(default)]
@@ -120,6 +126,13 @@ impl Verdict {
         self.fatal.is_empty() && self.unavailable.is_empty()
     }
 }
+
+fn default_settle_seconds() -> u64 {
+    60
+}
+
+/// How often an `activating` unit is asked again while it settles.
+const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
 const MOUNTINFO: &str = "/proc/self/mountinfo";
 
@@ -196,8 +209,19 @@ pub fn judge(
                     .to_string(),
             ),
             Some(command) => {
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_secs(contract.settle_seconds);
                 for (unit, want) in &expected {
-                    match activate::capture_with_arguments(command, &[unit]) {
+                    let mut asked = activate::capture_with_arguments(command, &[unit]);
+                    // Still coming up: wait, bounded, for a unit that is expected to be running.
+                    while *want == ExpectedState::Active
+                        && matches!(&asked, Ok(state) if state == "activating")
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(SETTLE_POLL);
+                        asked = activate::capture_with_arguments(command, &[unit]);
+                    }
+                    match asked {
                         Err(e) => verdict
                             .unavailable
                             .push(format!("the state of {} could not be read: {}", unit, e)),
