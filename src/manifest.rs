@@ -264,6 +264,9 @@ pub enum ManifestError {
         plane: String,
     },
     Invalid(Vec<String>),
+    /// Several sources were configured and none of them produced a verified manifest. Each
+    /// entry is `(source, why it failed)`, in the order the sources were tried.
+    Sources(Vec<(String, ManifestError)>),
 }
 
 impl fmt::Display for ManifestError {
@@ -288,6 +291,14 @@ impl fmt::Display for ManifestError {
             }
             ManifestError::PlaneNotFound { host, plane } => {
                 write!(f, "manifest host {:?} has no plane {:?}", host, plane)
+            }
+            ManifestError::Sources(failures) => {
+                write!(f, "no manifest source produced a verified manifest:")?;
+                for (source, error) in failures {
+                    let text = error.to_string();
+                    write!(f, " [{}] {};", source, text.trim_end())?;
+                }
+                Ok(())
             }
             ManifestError::Invalid(problems) => {
                 writeln!(
@@ -321,12 +332,44 @@ pub trait Fetcher {
 /// can retry; an unbounded read can silently stop convergence forever.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The real one: an HTTPS GET. Thin and untested by design -- what needs testing is the
-/// verify/parse/select logic every byte it returns then goes through.
+/// A manifest source that is a local file instead of a URL: `file:///path` or an absolute path.
+/// `None` for everything else (an HTTP(S) URL).
+///
+/// A file source exists so the machine that must repair itself can read its own signed
+/// publication from its own disk, without a network, a resolver or any service that the very
+/// change being repaired may have taken down. The bytes get no more trust than HTTP ones: they
+/// go through the same signature verification (`verify_body`), and the detached signature of a
+/// schema-v3 manifest is the sibling file `<path>.sig`, exactly like `<url>.sig`.
+pub fn local_source_path(source: &str) -> Option<&str> {
+    if let Some(rest) = source.strip_prefix("file://") {
+        // `file:///abs/path` (empty authority) or `file://localhost/abs/path`.
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        return rest.starts_with('/').then_some(rest);
+    }
+    source.starts_with('/').then_some(source)
+}
+
+/// Whether `source` is a spelling this receiver can read at all.
+pub fn valid_source(source: &str) -> bool {
+    source.starts_with("https://")
+        || source.starts_with("http://")
+        || local_source_path(source).is_some()
+}
+
+/// Upper bound for a file source. A signed pointer is a few KiB; a file that is a hundred times
+/// larger is a mistake or an attack, and reading it whole would only turn that into memory use.
+const MAX_LOCAL_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The real one: an HTTPS GET, or a read of a local file for a file source (see
+/// `local_source_path`). Thin and untested by design on the network side -- what needs testing
+/// is the verify/parse/select logic every byte it returns then goes through.
 pub struct HttpFetcher;
 
 impl Fetcher for HttpFetcher {
     fn get(&self, url: &str) -> Result<String, String> {
+        if let Some(path) = local_source_path(url) {
+            return read_local_source(path);
+        }
         ureq::get(url)
             .timeout(FETCH_TIMEOUT)
             .call()
@@ -334,6 +377,22 @@ impl Fetcher for HttpFetcher {
             .into_string()
             .map_err(|e| e.to_string())
     }
+}
+
+fn read_local_source(path: &str) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("reading {}: {}", path, e))?;
+    let mut text = String::new();
+    file.take(MAX_LOCAL_SOURCE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("reading {}: {}", path, e))?;
+    if text.len() as u64 > MAX_LOCAL_SOURCE_BYTES {
+        return Err(format!(
+            "{} is larger than {} bytes",
+            path, MAX_LOCAL_SOURCE_BYTES
+        ));
+    }
+    Ok(text)
 }
 
 /// Fetches `url` and its detached signature at `<url>.sig` through `fetcher`, verifies the
@@ -350,6 +409,36 @@ pub fn fetch_and_verify(
         .get(url)
         .map_err(|e| ManifestError::Fetch(url.to_string(), e))?;
     verify_body(fetcher, url, &body, public_key, hostname, plane)
+}
+
+/// [`fetch_and_verify`] over a LIST of sources, tried in order: the first source whose fetch AND
+/// signature verification both succeed decides, and its position in the list says which one it
+/// was. A source that is reachable but serves bytes that do not verify (a stale mirror, a wrong
+/// key, a torn file) is skipped like an unreachable one: verification is what makes a source
+/// trustworthy, never its position. With one source the error is that source's own, unchanged;
+/// with several, every failure is listed so the operator sees why the preferred one lost.
+pub fn fetch_and_verify_any(
+    fetcher: &dyn Fetcher,
+    sources: &[String],
+    public_key: &str,
+    hostname: &str,
+    plane: &str,
+) -> Result<(Target, usize), ManifestError> {
+    let mut failures = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        match fetch_and_verify(fetcher, source, public_key, hostname, plane) {
+            Ok(target) => return Ok((target, index)),
+            Err(error) => failures.push((source.clone(), error)),
+        }
+    }
+    match failures.len() {
+        0 => Err(ManifestError::Fetch(
+            "(no source)".to_string(),
+            "no manifest source is configured".to_string(),
+        )),
+        1 => Err(failures.remove(0).1),
+        _ => Err(ManifestError::Sources(failures)),
+    }
 }
 
 /// [`fetch_and_verify`] over manifest bytes that have ALREADY been fetched from `url`.
@@ -761,6 +850,29 @@ pub fn sign_detached(name: &str, key: &SigningKey, message: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_sources_are_paths_and_file_urls_only() {
+        assert_eq!(
+            local_source_path("/var/lib/origin/stable.json"),
+            Some("/var/lib/origin/stable.json")
+        );
+        assert_eq!(
+            local_source_path("file:///var/lib/x.json"),
+            Some("/var/lib/x.json")
+        );
+        assert_eq!(
+            local_source_path("file://localhost/var/lib/x.json"),
+            Some("/var/lib/x.json")
+        );
+        assert_eq!(local_source_path("file://remote/x.json"), None);
+        assert_eq!(local_source_path("https://example.org/x.json"), None);
+        assert_eq!(local_source_path("relative/x.json"), None);
+        assert!(valid_source("https://example.org/x.json"));
+        assert!(valid_source("/abs/x.json"));
+        assert!(!valid_source("ftp://example.org/x.json"));
+        assert!(!valid_source(""));
+    }
 
     #[test]
     fn shared_schema_vocabulary_matches_the_rust_enums() {

@@ -32,23 +32,24 @@ use nixdeploy::publish::{publish, PublishArgs};
 use nixdeploy::receive::{CompatibilityFacts, DeltaSources, Env, ReceiverConfig};
 use nixdeploy::{HeldReason, Outcome, RefusedReason, Stage};
 
-const OLD_PATH: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-system-old";
-const NEW_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-system-new";
-const DEP_PATH: &str = "/nix/store/cccccccccccccccccccccccccccccccc-dependency";
-const BOOT_ARTIFACT: &str = "/nix/store/dddddddddddddddddddddddddddddddd-primary-boot";
-const RESCUE_ARTIFACT: &str = "/nix/store/ffffffffffffffffffffffffffffffff-nixrescue-boot";
-const RESCUE_IMAGE: &str = "image-host-a-nixrescue-2026-08";
-const MANIFEST_URL: &str = "https://example.org/nixdeploy/manifest.json";
-const IMAGE: &str = "image-host-a-2026-08";
+pub(crate) const OLD_PATH: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-system-old";
+pub(crate) const NEW_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-system-new";
+pub(crate) const DEP_PATH: &str = "/nix/store/cccccccccccccccccccccccccccccccc-dependency";
+pub(crate) const BOOT_ARTIFACT: &str = "/nix/store/dddddddddddddddddddddddddddddddd-primary-boot";
+pub(crate) const RESCUE_ARTIFACT: &str =
+    "/nix/store/ffffffffffffffffffffffffffffffff-nixrescue-boot";
+pub(crate) const RESCUE_IMAGE: &str = "image-host-a-nixrescue-2026-08";
+pub(crate) const MANIFEST_URL: &str = "https://example.org/nixdeploy/manifest.json";
+pub(crate) const IMAGE: &str = "image-host-a-2026-08";
 /// A second target used only by tests that move the published pointer.
-const OTHER_PATH: &str = "/nix/store/11111111111111111111111111111111-system-other";
+pub(crate) const OTHER_PATH: &str = "/nix/store/11111111111111111111111111111111-system-other";
 
 // ---------------------------------------------------------------------------------------
 // The world outside the process
 // ---------------------------------------------------------------------------------------
 
 /// Serves the bytes `publish` actually wrote, from disk, the way an HTTP origin would.
-struct FileFetcher {
+pub(crate) struct FileFetcher {
     manifest: PathBuf,
     /// Applied to the manifest body after reading it -- how a tampering test puts different
     /// bytes in front of the receiver than the ones the publisher signed.
@@ -107,9 +108,9 @@ impl NarinfoSource for FakeNarinfo {
     }
 }
 
-struct TestEnv {
-    hostname: String,
-    fetcher: FileFetcher,
+pub(crate) struct TestEnv {
+    pub(crate) hostname: String,
+    pub(crate) fetcher: Box<dyn Fetcher>,
     /// Paths this machine's store already holds.
     present: HashSet<String>,
     /// What the substituter says everything else costs.
@@ -137,7 +138,7 @@ struct TestEnv {
 }
 
 /// The receiver config a closure ships, reduced to what judging reads, in the module's shape.
-fn shipped_config(plane: &str, identity: Option<&str>, gate: &[String]) -> String {
+pub(crate) fn shipped_config(plane: &str, identity: Option<&str>, gate: &[String]) -> String {
     let mut plane_json = serde_json::json!({ "name": plane, "backend": plane });
     if let Some(identity) = identity {
         plane_json["identity"] = identity.into();
@@ -151,7 +152,7 @@ impl Env for TestEnv {
     }
 
     fn fetcher(&self) -> &dyn Fetcher {
-        &self.fetcher
+        self.fetcher.as_ref()
     }
 
     fn delta_sources(&self, _cfg: &ReceiverConfig) -> Result<DeltaSources, String> {
@@ -222,28 +223,28 @@ impl Env for TestEnv {
 // Fixture
 // ---------------------------------------------------------------------------------------
 
-struct Fixture {
-    dir: PathBuf,
-    public_key: String,
+pub(crate) struct Fixture {
+    pub(crate) dir: PathBuf,
+    pub(crate) public_key: String,
     /// The file the fake activation adapter reads and writes. Holding the "currently running"
     /// store path in a file is what makes activation OBSERVABLE: a receiver that refuses must
     /// leave it untouched, and one that converges must have changed it.
-    state: PathBuf,
-    manifest: PathBuf,
+    pub(crate) state: PathBuf,
+    pub(crate) manifest: PathBuf,
 }
 
 impl Fixture {
     /// Publishes a real manifest for `host-a` and returns everything a receiver needs to be
     /// pointed at it.
-    fn new(tag: &str, image: Option<&str>) -> Fixture {
+    pub(crate) fn new(tag: &str, image: Option<&str>) -> Fixture {
         Self::new_for_plane(tag, "nixos", None, image)
     }
 
-    fn new_home_manager(tag: &str, identity: &str) -> Fixture {
+    pub(crate) fn new_home_manager(tag: &str, identity: &str) -> Fixture {
         Self::new_for_plane(tag, "home-manager", Some(identity), None)
     }
 
-    fn new_for_plane(
+    pub(crate) fn new_for_plane(
         tag: &str,
         plane: &str,
         identity: Option<&str>,
@@ -334,18 +335,23 @@ impl Fixture {
         }
     }
 
-    fn textfile(&self) -> PathBuf {
+    pub(crate) fn textfile(&self) -> PathBuf {
         self.dir.join("nixdeploy.prom")
     }
 
     /// A receiver config in exactly the JSON shape a Nix module renders. Written to disk and
     /// loaded back through the real `load_config`, so a field this crate cannot actually
     /// parse fails here rather than in production.
-    fn config(&self, ceiling: Option<u64>, reimage: Option<&str>, metrics: bool) -> PathBuf {
+    pub(crate) fn config(
+        &self,
+        ceiling: Option<u64>,
+        reimage: Option<&str>,
+        metrics: bool,
+    ) -> PathBuf {
         self.config_for_plane("nixos", None, ceiling, reimage, metrics)
     }
 
-    fn boot_reconcile_config(&self, command: &str) -> PathBuf {
+    pub(crate) fn boot_reconcile_config(&self, command: &str) -> PathBuf {
         let path = self.config(Some(10_000), None, true);
         let mut document: serde_json::Value = serde_json::from_slice(
             &fs::read(&path).expect("read receiver config for boot reconciler"),
@@ -363,13 +369,13 @@ impl Fixture {
         path
     }
 
-    fn home_manager_config(&self, identity: &str) -> PathBuf {
+    pub(crate) fn home_manager_config(&self, identity: &str) -> PathBuf {
         self.config_for_plane("home-manager", Some(identity), Some(10_000), None, false)
     }
 
     /// The ordinary config with one health-gate command, so a test can count how many runs
     /// actually reached the full pipeline's post-check.
-    fn config_with_health_gate(&self, gate: &str) -> PathBuf {
+    pub(crate) fn config_with_health_gate(&self, gate: &str) -> PathBuf {
         let path = self.config(Some(10_000), None, true);
         let mut document: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).expect("read receiver config"))
@@ -386,7 +392,7 @@ impl Fixture {
         path
     }
 
-    fn config_for_plane(
+    pub(crate) fn config_for_plane(
         &self,
         plane: &str,
         identity: Option<&str>,
@@ -445,12 +451,12 @@ impl Fixture {
     /// A receiver config with a dry-activate preflight and the given hold patterns. The
     /// activate command still writes the synthetic current-path marker, so every test here
     /// can prove whether activation ran.
-    fn hold_config(&self, hold_units: &[&str], preflight: &str) -> PathBuf {
+    pub(crate) fn hold_config(&self, hold_units: &[&str], preflight: &str) -> PathBuf {
         self.hold_config_stop(hold_units, &[], preflight)
     }
 
     /// `hold_config` with the stop-only list (`holdOnStop`) as well.
-    fn hold_config_stop(
+    pub(crate) fn hold_config_stop(
         &self,
         hold_units: &[&str],
         hold_on_stop: &[&str],
@@ -495,7 +501,7 @@ impl Fixture {
     /// A receiver whose candidate really activates, fails its health gate, and can roll
     /// back to the previously observed closure. The attempt file makes a repeat activation
     /// observable independently of the current-path file that rollback restores.
-    fn poison_config(&self) -> (PathBuf, PathBuf, PathBuf) {
+    pub(crate) fn poison_config(&self) -> (PathBuf, PathBuf, PathBuf) {
         let receiver_state = self.dir.join("poison-state");
         fs::create_dir_all(&receiver_state).expect("create receiver state directory");
         let attempts = self.dir.join("activation-attempts");
@@ -543,7 +549,10 @@ impl Fixture {
     /// removes the service; rolling back restores the old closure and the service. Every
     /// activation is counted. Returns (config, receiver state, activation attempts, the running
     /// gate command).
-    fn gated_service_config(&self, service: &Path) -> (PathBuf, PathBuf, PathBuf, String) {
+    pub(crate) fn gated_service_config(
+        &self,
+        service: &Path,
+    ) -> (PathBuf, PathBuf, PathBuf, String) {
         let receiver_state = self.dir.join("gated-service-state");
         fs::create_dir_all(&receiver_state).expect("create receiver state directory");
         fs::write(service, "active").expect("start the gated service");
@@ -584,7 +593,7 @@ impl Fixture {
     /// Models switch-to-configuration's partial-success shape: it selects the target, then
     /// exits 4 because one or more unit jobs failed. `rollback_status` lets tests distinguish
     /// a fully completed rollback from one that merely moved the current-path marker.
-    fn partial_activation_config(
+    pub(crate) fn partial_activation_config(
         &self,
         rollback_status: i32,
     ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
@@ -642,7 +651,7 @@ impl Fixture {
     /// (exit 0): a transient failure (`fail_times` 1) or a real one (`fail_times` beyond the one
     /// retry). Every activation records whether the target's pin existed while it ran, every
     /// rollback that it ran. Returns (config, receiver state, attempts, pin seen, rollbacks, health).
-    fn flaky_activation_config(
+    pub(crate) fn flaky_activation_config(
         &self,
         fail_times: usize,
     ) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
@@ -706,7 +715,7 @@ impl Fixture {
     /// Models Home Manager's dangerous ordering: the target profile is registered and
     /// activation mutates state, but the final current marker never advances. The rollback
     /// command records the exact previous path it receives from the engine.
-    fn hidden_side_effect_config(&self) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    pub(crate) fn hidden_side_effect_config(&self) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         let receiver_state = self.dir.join("hidden-side-effect-state");
         fs::create_dir_all(&receiver_state).expect("create receiver state directory");
         let profile = self.dir.join("hidden-profile");
@@ -758,7 +767,7 @@ impl Fixture {
 
     /// Makes the post-activation currentPath read fail, but allows the post-rollback read.
     /// This proves a broken observer cannot erase the fact that the actuator already ran.
-    fn post_activation_observer_failure_config(&self) -> (PathBuf, PathBuf) {
+    pub(crate) fn post_activation_observer_failure_config(&self) -> (PathBuf, PathBuf) {
         let receiver_state = self.dir.join("observer-failure-state");
         fs::create_dir_all(&receiver_state).expect("create receiver state directory");
         let activation_marker = self.dir.join("observer-activation-marker");
@@ -807,7 +816,7 @@ impl Fixture {
         (config, rollback_argument)
     }
 
-    fn env(&self, tamper: Option<fn(String) -> String>) -> TestEnv {
+    pub(crate) fn env(&self, tamper: Option<fn(String) -> String>) -> TestEnv {
         // The target is missing and pulls in one dependency (200 + 300 bytes); the old
         // system is present, so a walk that ever asked about it would fail the fake cache.
         let mut sizes = HashMap::new();
@@ -828,10 +837,10 @@ impl Fixture {
 
         TestEnv {
             hostname: "host-a".to_string(),
-            fetcher: FileFetcher {
+            fetcher: Box::new(FileFetcher {
                 manifest: self.manifest.clone(),
                 tamper,
-            },
+            }),
             present: [OLD_PATH.to_string()].into_iter().collect(),
             sizes,
             delta_calls: RefCell::new(0),
@@ -846,11 +855,11 @@ impl Fixture {
         }
     }
 
-    fn current_path(&self) -> String {
+    pub(crate) fn current_path(&self) -> String {
         fs::read_to_string(&self.state).expect("read state")
     }
 
-    fn metrics_text(&self) -> String {
+    pub(crate) fn metrics_text(&self) -> String {
         fs::read_to_string(self.textfile()).expect("read metrics textfile")
     }
 }
@@ -867,7 +876,7 @@ impl Drop for Fixture {
 /// development).
 /// Publishes the fixture's manifest again, naming `target` for host-a's plane instead of NEW_PATH
 /// (signed with the same key, revision "rev-2"): the pointer moving while a receiver waits.
-fn republish(dir: &Path, manifest: &Path, target: &str) {
+pub(crate) fn republish(dir: &Path, manifest: &Path, target: &str) {
     let targets_file = dir.join("targets.json");
     let targets = fs::read_to_string(&targets_file).expect("read targets");
     let moved = dir.join("targets-moved.json");
@@ -888,7 +897,7 @@ fn republish(dir: &Path, manifest: &Path, target: &str) {
     .expect("republish");
 }
 
-fn sh(body: &str) -> String {
+pub(crate) fn sh(body: &str) -> String {
     format!("/bin/sh -c '{}'", body)
 }
 
@@ -3119,7 +3128,7 @@ fn the_default_config_path_is_the_documented_one() {
 impl Fixture {
     /// The ordinary fixture config plus `holdWhile`. No hold lists, so the preflight is
     /// never invoked and the guard is the only thing that can hold this run.
-    fn guard_config(&self, guard: &str) -> PathBuf {
+    pub(crate) fn guard_config(&self, guard: &str) -> PathBuf {
         let receiver_state = self.dir.join("guard-state");
         fs::create_dir_all(&receiver_state).expect("create receiver state directory");
         let activate = sh(&format!("printf %s $0 > {}", self.state.display()));

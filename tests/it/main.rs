@@ -7,3 +7,4 @@ mod outcome_test;
 mod pipeline_test;
 mod release_system_test;
 mod rings_test;
+mod safety_test;

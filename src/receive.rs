@@ -155,8 +155,40 @@ pub struct NotifyConfig {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManifestConfig {
+    /// The one manifest source of a config written before `sources` existed. When `sources`
+    /// is set, this is only the first of them (a renderer keeps it so an older receiver
+    /// binary, which knows no list, still reads the preferred source).
+    #[serde(default)]
     pub url: String,
+    /// Where the signed publication can be read, in order of preference: an HTTP(S) URL, a
+    /// `file://` URL or an absolute path. The first source whose bytes fetch AND verify wins
+    /// (`manifest::fetch_and_verify_any`). A machine that has to receive its own repair lists a
+    /// local file here beside the network source, so the repair does not depend on a service
+    /// the repaired change may have taken down.
+    #[serde(default)]
+    pub sources: Vec<String>,
     pub public_key: String,
+}
+
+impl ManifestConfig {
+    /// The sources to try, in order: `sources`, or the single legacy `url`.
+    pub fn effective_sources(&self) -> Vec<String> {
+        if self.sources.is_empty() {
+            if self.url.is_empty() {
+                Vec::new()
+            } else {
+                vec![self.url.clone()]
+            }
+        } else {
+            self.sources.clone()
+        }
+    }
+
+    /// What a verified check is bound to: pointing the plane at different sources must not
+    /// inherit the earlier decision. For the single legacy source this is the URL itself.
+    fn binding(&self) -> String {
+        self.effective_sources().join(" ")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1499,17 +1531,9 @@ fn observe_publication(
     config_digest: Option<&str>,
     measured: &mut Measured,
 ) -> Result<Publication, Outcome> {
-    let body = env
-        .fetcher()
-        .get(&cfg.manifest.url)
-        .map_err(|detail| Outcome::Failed {
-            stage: Stage::Manifest,
-            detail: format!("fetching {}: {}", cfg.manifest.url, detail),
-        })?;
-    let target = manifest::verify_body(
+    let (target, _source) = manifest::fetch_and_verify_any(
         env.fetcher(),
-        &cfg.manifest.url,
-        &body,
+        &cfg.manifest.effective_sources(),
         &cfg.manifest.public_key,
         hostname,
         &cfg.plane.name,
@@ -1544,7 +1568,7 @@ fn observe_publication(
                 &target,
                 config_digest,
                 &entry_digest,
-                &cfg.manifest.url,
+                &cfg.manifest.binding(),
                 env.boot_id().ok(),
                 // Reuse requires the record's boot role to be settled; the entry is unchanged,
                 // so it still is.
@@ -1584,7 +1608,7 @@ fn can_reuse_previous_check(
     let Some(verified) = previous.verified.as_ref() else {
         return false;
     };
-    if verified.manifest_url != cfg.manifest.url
+    if verified.manifest_url != cfg.manifest.binding()
         || verified.config_sha256 != config_digest
         || verified.plane_entry_sha256 != entry_digest
     {
@@ -1831,7 +1855,7 @@ fn converge_following(
             &target,
             config_digest,
             &entry_digest,
-            &cfg.manifest.url,
+            &cfg.manifest.binding(),
             env.boot_id().ok(),
             // The already-current path just ran (or has nothing to run) the boot actuator.
             true,
@@ -1932,14 +1956,14 @@ fn converge_following(
     }
 
     let recheck = || {
-        manifest::fetch_and_verify(
+        manifest::fetch_and_verify_any(
             env.fetcher(),
-            &cfg.manifest.url,
+            &cfg.manifest.effective_sources(),
             &cfg.manifest.public_key,
             &hostname,
             &cfg.plane.name,
         )
-        .map(|t| t.store_path)
+        .map(|(t, _)| t.store_path)
         .map_err(|e| e.to_string())
     };
     let retried = match activate_with_retry(cfg, env, &target.store_path, &current, &recheck) {
@@ -1981,7 +2005,7 @@ fn converge_following(
                 &target,
                 config_digest,
                 &entry_digest,
-                &cfg.manifest.url,
+                &cfg.manifest.binding(),
                 env.boot_id().ok(),
                 // This run deliberately deferred the boot actuator; the next tick must take
                 // the full path so it runs before any check may be reused.
@@ -2249,6 +2273,16 @@ pub fn load_config(path: &Path) -> Result<ReceiverConfig, String> {
             return Err("plane.identity is only valid for home-manager".to_string())
         }
         _ => {}
+    }
+    let sources = cfg.manifest.effective_sources();
+    if sources.is_empty() {
+        return Err("manifest needs `url` or a non-empty `sources`".to_string());
+    }
+    if let Some(bad) = sources.iter().find(|s| !manifest::valid_source(s)) {
+        return Err(format!(
+            "manifest source {:?} is neither an http(s) URL, a file:// URL nor an absolute path",
+            bad
+        ));
     }
     if cfg.plane.name != cfg.plane.backend.as_str() {
         return Err(format!(
