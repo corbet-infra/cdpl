@@ -2145,3 +2145,39 @@ fn the_origin_epoch_never_goes_down_and_ranks_before_the_generation() {
     let (_, identity) = verify_channel(&bytes, &public_key(&fixture)).unwrap();
     assert_eq!(identity.unwrap().origin_epoch, 3);
 }
+
+// VM finding (ctrdtest2, scenario 2c): selectedExitCodes comes from the RUNNING generation
+
+#[test]
+fn the_first_generation_that_declares_a_contract_is_judged_by_it_even_from_one_without() {
+    let fixture = Fixture::new("ct-first-contract", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "active");
+    units.fail("old-unrelated.service loaded failed failed\n");
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "baseline": ["core.service"] }),
+    );
+    // The RUNNING generation's config knows no selectedExitCodes (it predates the contract); the
+    // target's own shipped config says status 4 is "selected, jobs failed".
+    patch_config(&config, |doc| {
+        doc["activation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("selectedExitCodes");
+    });
+    let mut shipped: serde_json::Value =
+        serde_json::from_str(env.shipped.borrow()[NEW_PATH].as_ref().unwrap()).unwrap();
+    shipped["activation"] = serde_json::json!({ "selectedExitCodes": [4] });
+    env.shipped
+        .borrow_mut()
+        .insert(NEW_PATH.to_string(), Some(shipped.to_string()));
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(lines(&rollbacks).is_empty());
+}

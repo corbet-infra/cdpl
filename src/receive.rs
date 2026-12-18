@@ -600,6 +600,10 @@ struct Shipped {
     manifest: Option<ManifestConfig>,
     /// What the closure declares about going back from it (`transition.rs`).
     transition: Option<transition::ShippedTransition>,
+    /// The `activation.selectedExitCodes` of the TARGET's own config. The running generation's
+    /// list is what an older receiver knows; the generation that first declares a contract must
+    /// be judged by it even when the generation doing the switch predates it.
+    selected_exit_codes: Vec<i32>,
 }
 
 /// How the closure `target` is to be judged: the `healthGate` and the contract of ITS OWN rendered
@@ -646,6 +650,15 @@ fn judge_shipped(
         manifest: Option<ManifestConfig>,
         #[serde(default)]
         transition: Option<transition::ShippedTransition>,
+        #[serde(default)]
+        activation: Option<ShippedActivation>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ShippedActivation {
+        #[serde(default)]
+        selected_exit_codes: Vec<i32>,
     }
 
     let place = shipped_config_path(cfg.plane.backend);
@@ -679,6 +692,10 @@ fn judge_shipped(
         contract: shipped.contract,
         manifest: shipped.manifest,
         transition: shipped.transition,
+        selected_exit_codes: shipped
+            .activation
+            .map(|a| a.selected_exit_codes)
+            .unwrap_or_default(),
     })
 }
 
@@ -1792,10 +1809,10 @@ fn attempt_activation(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal) -> 
         Ok(attempt)
             if tx.contract
                 && attempt.became
-                && attempt
-                    .raw
-                    .exit_code()
-                    .is_some_and(|code| cfg.activation.selected_exit_codes.contains(&code)) =>
+                && attempt.raw.exit_code().is_some_and(|code| {
+                    cfg.activation.selected_exit_codes.contains(&code)
+                        || tx.selected_exit_codes.contains(&code)
+                }) =>
         {
             eprintln!(
                 "nixdeploy: receive: the activation of {:?} {} after selecting it; the target's \
@@ -2791,6 +2808,7 @@ fn complete_pending_switch(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Ou
         tx.contract = true;
         tx.failed_before = crate::contract::failed_units(contract);
     }
+    tx.selected_exit_codes = shipped.selected_exit_codes.clone();
     match attempt_activation(cfg, env, &mut tx) {
         AttemptResult::Succeeded => finish_transition(cfg, env, &mut tx, &shipped),
         AttemptResult::NotStarted(outcome) | AttemptResult::Unfinished(outcome) => Err(outcome),
@@ -3152,6 +3170,7 @@ fn converge_following(
     }
     tx.pointer_generation = target.pointer.as_ref().map(|p| p.generation);
     tx.pointer_epoch = target.pointer.as_ref().map(|p| p.origin_epoch);
+    tx.selected_exit_codes = target_shipped.selected_exit_codes.clone();
     let declared = transition::combine(
         target.transition.as_ref(),
         target_shipped.transition.as_ref(),

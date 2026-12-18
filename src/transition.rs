@@ -123,6 +123,10 @@ pub struct Journal {
     /// raised into the plane's floor when the transition crosses its point of no return.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_epoch: Option<u64>,
+    /// The target's own `activation.selectedExitCodes` (see `Shipped`): consulted besides the
+    /// running generation's, so the switch that first introduces a contract is judged by it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_exit_codes: Vec<i32>,
     /// Whether the target declares a contract (`contract.rs`).
     #[serde(default)]
     pub contract: bool,
@@ -176,6 +180,7 @@ impl Journal {
             attempts: 0,
             no_return_from: None,
             failed_before: None,
+            selected_exit_codes: Vec::new(),
             state_epoch: None,
             contract: false,
             reached_gate: false,
