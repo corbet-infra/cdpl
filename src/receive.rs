@@ -322,6 +322,9 @@ fn plane_entry_digest(target: &manifest::Target) -> String {
         target: &'a str,
         boot: Option<&'a manifest::BootSpec>,
         allow_units: &'a [String],
+        // Absent for every target that declares none, so those keep the digest they had.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transition: Option<&'a crate::release::TransitionDeclaration>,
     }
     let entry = Entry {
         backend: target.backend,
@@ -329,6 +332,7 @@ fn plane_entry_digest(target: &manifest::Target) -> String {
         target: &target.store_path,
         boot: target.boot.as_ref(),
         allow_units: &target.allow_units,
+        transition: target.transition.as_ref(),
     };
     crate::release::digest_id(
         &serde_json::to_vec(&entry).expect("a Target's actionable fields always serialize"),
@@ -1547,6 +1551,12 @@ fn activate_with_retry(
         AttemptResult::Failed(detail) => detail,
     };
 
+    // The signed release forbids going backward from here: no pin, no rollback, no retry of
+    // the opposite direction. The next run continues this transition forward.
+    if tx.past_no_return() {
+        return ActivationRun::Ended(block_transition(cfg, env, tx, first_failure));
+    }
+
     let pin_result = persist_rejected_target(cfg, target, env.now_unix());
     let rollback = activate::rollback(&cfg.activation, previous);
     let exact = matches!(
@@ -1964,6 +1974,7 @@ fn finish_transition(
     shipped: &Shipped,
 ) -> Result<(), Outcome> {
     tx.phase = Phase::Verifying;
+    tx.reached_gate = true;
     if let Err(detail) = transition::store(cfg, tx, env.now_unix()) {
         eprintln!(
             "nixdeploy: receive: could not record the start of verification: {}",
@@ -1995,10 +2006,12 @@ fn finish_transition(
     }
 }
 
-/// A transition that could not be finished forward. Today every target may go backward: the
-/// target is pinned and the predecessor restored, exactly as for a first attempt. A transition
-/// whose target IS its predecessor (completing a switch somebody else started) has nothing to go
-/// back to and stays open.
+/// A transition that could not be finished forward. Unless its signed declaration forbids it,
+/// the target is pinned and the predecessor restored, exactly as for a first attempt. Past the
+/// declared point of no return (`release::NoReturnPoint`) the predecessor is never activated:
+/// the transition is `blocked` and every run continues it forward. A transition whose target IS
+/// its predecessor (completing a switch somebody else started) has nothing to go back to and
+/// stays open the same way.
 fn fail_transition(
     cfg: &ReceiverConfig,
     env: &dyn Env,
@@ -2006,6 +2019,9 @@ fn fail_transition(
     stage: Stage,
     detail: String,
 ) -> Outcome {
+    if tx.past_no_return() {
+        return block_transition(cfg, env, tx, detail);
+    }
     if tx.target == tx.predecessor {
         tx.needs = Some(
             "the interrupted switch could not be completed; it is retried on every run".to_string(),
@@ -2022,6 +2038,33 @@ fn fail_transition(
     let outcome = reject_and_rollback(cfg, env, &target, &predecessor, stage, detail);
     close_transition(cfg, env, tx, Phase::RolledBack);
     outcome
+}
+
+/// Leaves a transition that may not go backward open and says why. Nothing is rolled back and
+/// nothing is pinned; the writers the switch stopped stay stopped until a forward run succeeds.
+fn block_transition(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    tx: &mut Journal,
+    detail: String,
+) -> Outcome {
+    let needs = tx.needs.clone().unwrap_or_else(|| {
+        "the target to become healthy, or a newer publication that repairs it".to_string()
+    });
+    tx.detail = Some(detail.clone());
+    close_transition(cfg, env, tx, Phase::Blocked);
+    Outcome::Failed {
+        stage: Stage::Blocked,
+        detail: format!(
+            "{}; the signed release forbids going back to {:?} from this point, so nothing was \
+             rolled back and nothing is pinned: the machine is left as it is and the next run \
+             continues this transition forward. It needs: {}. Journal: {}",
+            detail,
+            tx.predecessor,
+            needs,
+            transition::journal_path(cfg).display()
+        ),
+    }
 }
 
 /// An interrupted switch can leave work behind with no journal at all (the process that started
@@ -2412,6 +2455,10 @@ fn converge_following(
         tx.expected_mounts = contract.mounts.clone();
         tx.must_return = contract.must_return.clone();
     }
+    if let Some(declaration) = &target.transition {
+        tx.no_return_from = Some(declaration.no_return_from);
+        tx.needs = declaration.needs.clone();
+    }
     if let Err(detail) = transition::store(cfg, &mut tx, env.now_unix()) {
         return Outcome::Failed {
             stage: Stage::State,
@@ -2436,6 +2483,7 @@ fn converge_following(
     };
 
     tx.phase = Phase::Verifying;
+    tx.reached_gate = true;
     if let Err(detail) = transition::store(cfg, &mut tx, env.now_unix()) {
         eprintln!(
             "nixdeploy: receive: could not record the start of verification: {}",
@@ -2496,18 +2544,13 @@ fn converge_following(
             }
         }
 
-        activate::HealthGateOutcome::Failed { command, detail } => {
-            let outcome = reject_and_rollback(
-                cfg,
-                env,
-                &target.store_path,
-                &current,
-                Stage::HealthCheckFailed,
-                format!("health gate command {:?} failed ({})", command, detail),
-            );
-            close_transition(cfg, env, &mut tx, Phase::RolledBack);
-            outcome
-        }
+        activate::HealthGateOutcome::Failed { command, detail } => fail_transition(
+            cfg,
+            env,
+            &mut tx,
+            Stage::HealthCheckFailed,
+            format!("health gate command {:?} failed ({})", command, detail),
+        ),
     }
 }
 

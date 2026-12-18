@@ -36,9 +36,22 @@ pub struct PromoteArgs {
     /// are written into the candidate's plane entry BEFORE signing, so they belong to exactly
     /// the artifact this promotion names and to nothing built later.
     pub allow_units: Vec<(String, String, Vec<String>)>,
+    /// `--no-return HOST/PLANE=switch|gate[:NEEDS]` (repeatable): the artifact's transition
+    /// declaration (`release::TransitionDeclaration`): from that point the receiver never
+    /// activates the predecessor again, whatever fails. Written into the candidate's plane
+    /// entry BEFORE signing, like `allowUnits`.
+    pub no_return: Vec<NoReturnArg>,
     /// Staged rollout. `None` is exactly the all-or-nothing promotion this command has
     /// always been; nothing below changes for a caller that never sets it.
     pub rings: Option<RingArgs>,
+}
+
+/// One `--no-return` argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoReturnArg {
+    pub host: String,
+    pub plane: String,
+    pub declaration: crate::release::TransitionDeclaration,
 }
 
 /// Inputs of a staged rollout (`rollout.rs`, `docs/rings.md`).
@@ -139,6 +152,7 @@ pub fn promote(args: &PromoteArgs, now_unix: u64) -> Result<PromotionResult, Pro
     let mut candidates: BTreeMap<String, ReleaseHostEntry> = serde_json::from_str(&targets_text)
         .map_err(|e| PromoteError::Parse(args.targets_file.clone(), e.to_string()))?;
     apply_allow_units(&mut candidates, &args.allow_units)?;
+    apply_no_return(&mut candidates, &args.no_return)?;
 
     let key_text = fs::read_to_string(&args.signing_key_file)
         .map_err(|e| PromoteError::Read(args.signing_key_file.clone(), e.to_string()))?;
@@ -303,6 +317,59 @@ fn apply_allow_units(
     Ok(())
 }
 
+/// Writes the operator's `--no-return` declarations into the candidate's plane entries. A plane
+/// that is not in the candidate is a usage error for the same reason as in `apply_allow_units`:
+/// a release that silently lacked the declaration would be rolled back across the line.
+fn apply_no_return(
+    candidates: &mut BTreeMap<String, ReleaseHostEntry>,
+    declared: &[NoReturnArg],
+) -> Result<(), PromoteError> {
+    for arg in declared {
+        let entry = candidates
+            .get_mut(&arg.host)
+            .and_then(|h| h.planes.get_mut(&arg.plane))
+            .ok_or_else(|| {
+                PromoteError::Usage(format!(
+                    "--no-return {}/{}: the candidate set has no such host plane",
+                    arg.host, arg.plane
+                ))
+            })?;
+        entry.transition = Some(arg.declaration.clone());
+    }
+    Ok(())
+}
+
+fn parse_no_return(value: &str) -> Result<NoReturnArg, PromoteError> {
+    let usage = || {
+        PromoteError::Usage(format!(
+            "--no-return {:?} is not HOST/PLANE=switch|gate[:NEEDS]",
+            value
+        ))
+    };
+    let (target, rest) = value.split_once('=').ok_or_else(usage)?;
+    let (host, plane) = target.split_once('/').ok_or_else(usage)?;
+    let (point, needs) = match rest.split_once(':') {
+        Some((point, needs)) => (point, Some(needs.trim().to_string())),
+        None => (rest, None),
+    };
+    let no_return_from = match point {
+        "switch" => crate::release::NoReturnPoint::Switch,
+        "gate" => crate::release::NoReturnPoint::Gate,
+        _ => return Err(usage()),
+    };
+    if host.is_empty() || plane.is_empty() || needs.as_deref() == Some("") {
+        return Err(usage());
+    }
+    Ok(NoReturnArg {
+        host: host.to_string(),
+        plane: plane.to_string(),
+        declaration: crate::release::TransitionDeclaration {
+            no_return_from,
+            needs,
+        },
+    })
+}
+
 pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
     let mut targets_file = None;
     let mut origin = None;
@@ -317,6 +384,7 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
     let mut ring_deadline = None;
     let mut reports_dir = None;
     let mut allow_units: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut no_return: Vec<NoReturnArg> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -340,6 +408,10 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
                     return Err(usage());
                 }
                 allow_units.push((host.to_string(), plane.to_string(), globs));
+            }
+            "--no-return" => {
+                let value = value_of(args, &mut i, flag, inline)?;
+                no_return.push(parse_no_return(&value)?);
             }
             "--rings" => rings_file = Some(PathBuf::from(value_of(args, &mut i, flag, inline)?)),
             "--ring-deadline" => {
@@ -441,6 +513,7 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
         result_file: result_file
             .ok_or_else(|| PromoteError::Usage("--result is required".to_string()))?,
         allow_units,
+        no_return,
         rings,
     })
 }
@@ -497,11 +570,17 @@ pub const USAGE: &str = "\
 nixdeploy promote --targets FILE --origin DIR --expected-base ID|none
                   --signing-key-file FILE --request-id ID --result FILE
                   [--published-at TS] [--host HOST...] [--plane PLANE...]
+                  [--allow-units HOST/PLANE=GLOB[,GLOB...]]
+                  [--no-return HOST/PLANE=switch|gate[:NEEDS]]
                   [--rings FILE --reports DIR [--ring-deadline SECONDS]]
 
 Atomically compose and promote a signed schema-v4 deployment set. The targets file is an
 unsigned candidate host map with per-artifact provenance. Every terminal request writes FILE;
 infrastructure errors write no terminal result and are safe to retry.
+
+--no-return declares, inside the signed release, the point of a plane's transition after which the
+predecessor must never run again (a storage-format change: `switch`); the receiver then recovers
+forward instead of rolling back past it.
 
 With --rings the release is delivered ring by ring instead of all at once (docs/rings.md).
 FILE is the inventory's ring export. Each run performs what is due and returns; run the same

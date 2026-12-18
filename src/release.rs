@@ -87,6 +87,40 @@ pub struct ReleasePlaneEntry {
     /// its bytes and its id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_units: Vec<String>,
+    /// What the signed release says about going back from this artifact: absent means the
+    /// receiver may restore the predecessor whenever the artifact fails (today's behaviour). Part
+    /// of the signed set, so it belongs to exactly this artifact. Omitted when absent, so every
+    /// existing set keeps its bytes and its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<TransitionDeclaration>,
+}
+
+/// The point of a transition after which the predecessor must not run again.
+///
+/// A switch to a closure that changes how persistent data is interpreted (a storage layout, a
+/// database format) cannot always be undone by activating the old closure: the old software would
+/// then run against state the new software already changed. The release that knows this says
+/// where the line is; the receiver never goes backward across it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoReturnPoint {
+    /// From the moment the switch is started: the new writers may run before the switch has
+    /// finished, so even a failed switch may not be followed by the old closure. The right
+    /// point for a storage-format change (before the first incompatible write).
+    Switch,
+    /// From the moment the switch has ended successfully and the machine is being judged: a
+    /// switch that fails outright may still be undone, a closure that is active and unhealthy
+    /// may not.
+    Gate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TransitionDeclaration {
+    pub no_return_from: NoReturnPoint,
+    /// What an operator must do or wait for when the transition cannot complete, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
 }
 
 /// A unit glob in `allowUnits`: the unit-name alphabet plus `*`, bounded. Anything else
@@ -970,6 +1004,15 @@ fn validate_set(set: &DeploymentSet) -> Vec<String> {
                     "name must equal backend {:?}",
                     plane.backend.as_str()
                 )));
+            }
+            if let Some(declaration) = &plane.transition {
+                if let Some(needs) = &declaration.needs {
+                    if needs.trim().is_empty() || needs.len() > 500 {
+                        problems.push(prefix(
+                            "transition.needs must be a non-empty text of at most 500 bytes",
+                        ));
+                    }
+                }
             }
             for glob in &plane.allow_units {
                 if !valid_unit_glob(glob) {

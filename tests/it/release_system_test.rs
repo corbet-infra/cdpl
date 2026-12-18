@@ -84,6 +84,7 @@ fn host(path: &str, byte: u8, revision_digit: char) -> ReleaseHostEntry {
                 artifact: artifact(path, byte, revision_digit),
                 boot: Some(ReleaseBootSpec::None),
                 allow_units: Vec::new(),
+                transition: None,
             },
         )]
         .into_iter()
@@ -114,6 +115,7 @@ fn system_manager_plane_may_attest_unmanaged_boot() {
                         artifact: artifact(PATH_A, 1, 'a'),
                         boot: Some(ReleaseBootSpec::None),
                         allow_units: Vec::new(),
+                        transition: None,
                     },
                 )]
                 .into_iter()
@@ -859,6 +861,7 @@ fn trusted_promote_boundary_writes_a_terminal_result_and_signed_channel() {
             request_id: "request-17".to_string(),
             result_file: result_file.clone(),
             allow_units: Vec::new(),
+            no_return: Vec::new(),
             rings: None,
         },
         0,
@@ -1028,6 +1031,7 @@ fn promote_writes_allow_units_into_the_named_plane_only_and_refuses_unknown_ones
         request_id: "request-allow".to_string(),
         result_file: result_file.clone(),
         allow_units: allow,
+        no_return: Vec::new(),
         rings: None,
     };
 

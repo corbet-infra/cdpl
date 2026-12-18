@@ -249,6 +249,12 @@ pub enum Stage {
     /// is over, and it does not guess: the machine is left as it is and the next run continues
     /// the same transition forward.
     Transition,
+    /// A transition whose signed declaration forbids going backward (`release::NoReturnPoint`)
+    /// has passed that point and then failed. The receiver does NOT activate the predecessor:
+    /// the machine is left as it is (writers that were stopped stay stopped), nothing is pinned,
+    /// and the next run tries to complete the transition forward. The detail says what it
+    /// needs. Distinct from `Rollback`, which is a rollback that was attempted and did not hold.
+    Blocked,
     /// A partial activation or health failure was followed by a rollback command that did
     /// not both exit zero and restore the exact pre-activation closure (or no rollback is
     /// configured). The most urgent `Failed` stage: the target is pinned, but the machine's

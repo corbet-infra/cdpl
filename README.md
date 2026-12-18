@@ -56,6 +56,16 @@ result from the journal; stopping the receiver stops only the waiting. `activati
 switch left work behind) that makes the receiver complete such a switch before it accepts any target. Without either option the
 receiver spawns `activate` itself, as before, and still journals.
 
+### Rollback is conditional
+
+Going back is only safe while the old software can still run against the state the new one touched. A release can say where
+that stops: `promote --no-return HOST/PLANE=switch|gate[:NEEDS]` writes `transition` into the signed plane entry. With `switch`
+(a storage-format change: the new writers may run before the switch has ended) the predecessor is never activated once the
+switch has been started; with `gate` only once the target is active and being judged. Past that point a failure leaves the
+machine as it is, pins nothing and ends as `failed` with stage `blocked`, whose detail says what the transition needs; every
+later run continues it forward (activate again, judge again). Without a declaration a failure is pinned and rolled back, as
+before.
+
 ## The publisher as a subcommand (not done)
 
 The queue worker stays Python until it is rewritten on its own (one unit, its tests as the contract). A Rust

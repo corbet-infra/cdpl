@@ -247,6 +247,9 @@ pub struct Target {
     /// Unit globs the signed release releases from the receiver's hold lists for this artifact
     /// (`release::ReleasePlaneEntry::allow_units`); always empty for a v3 manifest.
     pub allow_units: Vec<String>,
+    /// The signed transition declaration of the selected artifact (`release::TransitionDeclaration`):
+    /// where the predecessor may no longer run. Always absent for a v3 manifest.
+    pub transition: Option<crate::release::TransitionDeclaration>,
 }
 
 #[derive(Debug)]
@@ -523,6 +526,7 @@ pub(crate) fn verify_and_select(
         boot: entry.boot.clone(),
         artifact: None,
         allow_units: Vec::new(),
+        transition: None,
         source_revision: Some(doc.revision.clone()),
     })
 }
@@ -573,6 +577,7 @@ fn verify_release_and_select(
         source_revision: Some(entry.artifact.provenance.source.revision.clone()),
         artifact: Some(entry.artifact.clone()),
         allow_units: entry.allow_units.clone(),
+        transition: entry.transition.clone(),
     })
 }
 

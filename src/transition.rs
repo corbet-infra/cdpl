@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomicfile;
 use crate::receive::ReceiverConfig;
+use crate::release::NoReturnPoint;
 
 pub const JOURNAL_VERSION: u32 = 1;
 
@@ -96,6 +97,14 @@ pub struct Journal {
     /// How many times the switch has been started for this transition.
     #[serde(default)]
     pub attempts: u32,
+    /// The signed point after which the predecessor must not run again, copied from the
+    /// target's declaration when the transition was decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_return_from: Option<NoReturnPoint>,
+    /// Whether the machine has been judged at least once (the switch ended with the target
+    /// selected and the gate was reached): the `gate` no-return point.
+    #[serde(default)]
+    pub reached_gate: bool,
     /// What an unfinished transition waits for, in words an operator can act on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs: Option<String>,
@@ -138,10 +147,24 @@ impl Journal {
             switch_ok: false,
             observed_path: None,
             attempts: 0,
+            no_return_from: None,
+            reached_gate: false,
             needs: None,
             detail: None,
             started_at: now,
             updated_at: now,
+        }
+    }
+}
+
+impl Journal {
+    /// Whether going backward is now forbidden by the target's signed declaration.
+    pub fn past_no_return(&self) -> bool {
+        match self.no_return_from {
+            None => false,
+            // The switch may have started the new writers: any attempt counts.
+            Some(NoReturnPoint::Switch) => self.attempts > 0,
+            Some(NoReturnPoint::Gate) => self.reached_gate,
         }
     }
 }

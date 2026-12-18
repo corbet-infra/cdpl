@@ -482,3 +482,419 @@ fn an_interrupted_switch_that_cannot_be_completed_blocks_every_target() {
     assert_eq!(fixture.current_path(), OLD_PATH, "NEW was not accepted");
     assert_eq!(journal(&config).unwrap().phase, Phase::Blocked);
 }
+
+// ---------------------------------------------------------------------------------------
+// Signed releases (schema v4) for the receiver, used by S3 and S5
+// ---------------------------------------------------------------------------------------
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use nixdeploy::manifest::{parse_signing_key, Backend, Fetcher};
+use nixdeploy::release::{
+    Artifact, ArtifactProvenance, ArtifactRequirements, BuilderProvenance, NoReturnPoint,
+    PromotionRequest, PromotionStatus, ReleaseBootSpec, ReleaseHostEntry, ReleasePlaneEntry,
+    ReleaseStore, SourceProvenance, TransitionDeclaration,
+};
+
+pub(crate) fn v4_artifact(path: &str, byte: u8, revision_digit: char) -> Artifact {
+    Artifact {
+        target: path.to_string(),
+        nar_hash: format!("sha256-{}", BASE64.encode([byte; 32])),
+        closure_digest: format!("sha256:{}", format!("{:02x}", byte + 64).repeat(32)),
+        provenance: ArtifactProvenance {
+            source: SourceProvenance {
+                repository: "https://example.org/infra".to_string(),
+                revision: std::iter::repeat_n(revision_digit, 40).collect(),
+                lock_digest: format!("sha256:{}", format!("{:02x}", byte).repeat(32)),
+            },
+            builder: BuilderProvenance {
+                id: "builder-a/x86_64-linux".to_string(),
+                nix_version: "nix (Nix) 2.35.1".to_string(),
+                store_version: "2.35.1".to_string(),
+            },
+        },
+        requirements: ArtifactRequirements {
+            system: "x86_64-linux".to_string(),
+            minimum_store_version: "2.18.0".to_string(),
+        },
+    }
+}
+
+pub(crate) fn v4_candidates(
+    target: &str,
+    byte: u8,
+    declaration: Option<TransitionDeclaration>,
+) -> BTreeMap<String, ReleaseHostEntry> {
+    [(
+        "host-a".to_string(),
+        ReleaseHostEntry {
+            planes: [(
+                "nixos".to_string(),
+                ReleasePlaneEntry {
+                    backend: Backend::Nixos,
+                    identity: None,
+                    artifact: v4_artifact(target, byte, 'a'),
+                    boot: Some(ReleaseBootSpec::None),
+                    allow_units: Vec::new(),
+                    transition: declaration,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    )]
+    .into_iter()
+    .collect()
+}
+
+/// Serves the stable channel of a release origin as the receiver's manifest, whatever the URL.
+pub(crate) struct ChannelFetcher {
+    pub(crate) channel: PathBuf,
+}
+
+impl Fetcher for ChannelFetcher {
+    fn get(&self, _url: &str) -> Result<String, String> {
+        fs::read_to_string(&self.channel).map_err(|e| e.to_string())
+    }
+}
+
+/// A release origin next to the fixture, signed with the fixture's own key (so the ordinary
+/// config's public key verifies it).
+pub(crate) struct Origin {
+    pub(crate) store: ReleaseStore,
+    pub(crate) key_name: String,
+    pub(crate) key: ed25519_dalek::SigningKey,
+    pub(crate) dir: PathBuf,
+}
+
+impl Origin {
+    pub(crate) fn new(fixture: &Fixture) -> Origin {
+        let (key_name, key) =
+            parse_signing_key(&fs::read_to_string(fixture.dir.join("signing.key")).unwrap())
+                .expect("fixture signing key");
+        let dir = fixture.dir.join("origin");
+        Origin {
+            store: ReleaseStore::new(&dir),
+            key_name,
+            key,
+            dir,
+        }
+    }
+
+    /// Promotes `target` as the whole stable set and returns the new generation.
+    pub(crate) fn promote(
+        &self,
+        target: &str,
+        byte: u8,
+        declaration: Option<TransitionDeclaration>,
+        expected_base: Option<String>,
+        when: &str,
+    ) -> nixdeploy::release::PromotionOutcome {
+        let outcome = self
+            .store
+            .promote(
+                &PromotionRequest {
+                    candidates: v4_candidates(target, byte, declaration),
+                    hosts: BTreeSet::new(),
+                    planes: BTreeSet::new(),
+                    expected_base,
+                    published_at: when.to_string(),
+                },
+                &self.key_name,
+                &self.key,
+            )
+            .expect("promote");
+        assert_eq!(outcome.status, PromotionStatus::Promoted, "{outcome:?}");
+        outcome
+    }
+
+    pub(crate) fn channel(&self) -> PathBuf {
+        self.dir.join("channels/stable.json")
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// S3: conditional rollback
+// ---------------------------------------------------------------------------------------
+
+fn storage_change() -> TransitionDeclaration {
+    TransitionDeclaration {
+        no_return_from: NoReturnPoint::Switch,
+        needs: Some("the new storage writer to come up on the new layout".to_string()),
+    }
+}
+
+/// A receiver whose activation selects the target and then exits `exit` (4 = "target selected,
+/// some jobs failed"), with a rollback that leaves a marker and the old path.
+fn failing_switch_config(fixture: &Fixture, exit: i32) -> (PathBuf, PathBuf, PathBuf) {
+    let config = fixture.config(Some(10_000), None, false);
+    let log = fixture.dir.join("activations.log");
+    let rollbacks = fixture.dir.join("rollbacks.log");
+    patch_config(&config, |doc| {
+        doc["activation"]["activate"] = sh(&format!(
+            "printf %s $0 > {state}; echo $0 >> {log}; exit {exit}",
+            state = fixture.state.display(),
+            log = log.display(),
+        ))
+        .into();
+        doc["activation"]["rollback"] = sh(&format!(
+            "printf %s {old} > {state}; echo $0 >> {rollbacks}",
+            old = OLD_PATH,
+            state = fixture.state.display(),
+            rollbacks = rollbacks.display(),
+        ))
+        .into();
+    });
+    (config, log, rollbacks)
+}
+
+fn v4_env(fixture: &Fixture, origin: &Origin) -> crate::pipeline_test::TestEnv {
+    let mut env = fixture.env(None);
+    env.fetcher = Box::new(ChannelFetcher {
+        channel: origin.channel(),
+    });
+    env
+}
+
+#[test]
+fn past_a_declared_point_of_no_return_a_failed_switch_is_not_rolled_back() {
+    let fixture = Fixture::new("nr-switch", None);
+    let origin = Origin::new(&fixture);
+    origin.promote(
+        NEW_PATH,
+        1,
+        Some(storage_change()),
+        None,
+        "2026-12-18T10:00:00Z",
+    );
+    let (config, log, rollbacks) = failing_switch_config(&fixture, 4);
+    let env = v4_env(&fixture, &origin);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::Blocked, "{detail}");
+            assert!(
+                detail.contains("the new storage writer"),
+                "needs is said: {detail}"
+            );
+            assert!(detail.contains("nothing was rolled back"), "{detail}");
+        }
+        other => panic!("want a Blocked failure, got {other:?}"),
+    }
+    assert!(
+        lines(&rollbacks).is_empty(),
+        "the predecessor was never activated"
+    );
+    assert_eq!(
+        fixture.current_path(),
+        NEW_PATH,
+        "the machine is left as it is"
+    );
+    assert_eq!(
+        lines(&log),
+        vec![NEW_PATH.to_string()],
+        "and not retried in the same run"
+    );
+    assert!(
+        !state_dir(&config)
+            .join("rejected-target-nixos.json")
+            .exists(),
+        "a blocked transition pins nothing"
+    );
+    let end = journal(&config).unwrap();
+    assert_eq!(end.phase, Phase::Blocked);
+    assert!(end.past_no_return());
+}
+
+#[test]
+fn a_blocked_transition_is_continued_forward_by_the_next_run() {
+    let fixture = Fixture::new("nr-forward", None);
+    let origin = Origin::new(&fixture);
+    origin.promote(
+        NEW_PATH,
+        1,
+        Some(storage_change()),
+        None,
+        "2026-12-18T10:00:00Z",
+    );
+    let (config, log, rollbacks) = failing_switch_config(&fixture, 4);
+    let env = v4_env(&fixture, &origin);
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Failed {
+            stage: Stage::Blocked,
+            ..
+        }
+    ));
+
+    // What the machine needed has come up: the same activation now ends well.
+    patch_config(&config, |doc| {
+        doc["activation"]["activate"] = sh(&format!(
+            "printf %s $0 > {state}; echo $0 >> {log}",
+            state = fixture.state.display(),
+            log = log.display(),
+        ))
+        .into();
+    });
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert_eq!(
+        outcome,
+        Outcome::AlreadyCurrent {
+            rev: NEW_PATH.to_string()
+        }
+    );
+    assert_eq!(journal(&config).unwrap().phase, Phase::Completed);
+    assert!(lines(&rollbacks).is_empty(), "never a step backward");
+    assert_eq!(
+        lines(&log).len(),
+        2,
+        "one failed switch, one completing it forward"
+    );
+}
+
+#[test]
+fn a_gate_that_fails_after_the_declared_point_is_reported_not_undone() {
+    let fixture = Fixture::new("nr-gate", None);
+    let origin = Origin::new(&fixture);
+    let declaration = TransitionDeclaration {
+        no_return_from: NoReturnPoint::Gate,
+        needs: None,
+    };
+    origin.promote(NEW_PATH, 1, Some(declaration), None, "2026-12-18T10:00:00Z");
+    let (config, _log, rollbacks) = failing_switch_config(&fixture, 0);
+    patch_config(&config, |doc| {
+        doc["healthGate"] = serde_json::json!([sh("exit 1")]);
+    });
+    let env = v4_env(&fixture, &origin);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::Blocked, "{detail}");
+            assert!(detail.contains("health gate"), "{detail}");
+        }
+        other => panic!("want a Blocked failure, got {other:?}"),
+    }
+    assert!(lines(&rollbacks).is_empty());
+    assert_eq!(fixture.current_path(), NEW_PATH);
+}
+
+#[test]
+fn the_gate_point_still_rolls_back_a_switch_that_failed_before_the_gate() {
+    let fixture = Fixture::new("nr-gate-early", None);
+    let origin = Origin::new(&fixture);
+    let declaration = TransitionDeclaration {
+        no_return_from: NoReturnPoint::Gate,
+        needs: None,
+    };
+    origin.promote(NEW_PATH, 1, Some(declaration), None, "2026-12-18T10:00:00Z");
+    let (config, _log, rollbacks) = failing_switch_config(&fixture, 4);
+    let env = v4_env(&fixture, &origin);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        matches!(&outcome, Outcome::Failed { stage, .. } if *stage != Stage::Blocked),
+        "{outcome:?}"
+    );
+    assert!(
+        !lines(&rollbacks).is_empty(),
+        "the gate point was not reached: today's behaviour"
+    );
+    assert_eq!(fixture.current_path(), OLD_PATH);
+}
+
+#[test]
+fn without_a_declaration_a_failed_switch_is_rolled_back_as_before() {
+    let fixture = Fixture::new("nr-none", None);
+    let origin = Origin::new(&fixture);
+    origin.promote(NEW_PATH, 1, None, None, "2026-12-18T10:00:00Z");
+    let (config, _log, rollbacks) = failing_switch_config(&fixture, 4);
+    let env = v4_env(&fixture, &origin);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Failed { .. }));
+    assert!(!lines(&rollbacks).is_empty());
+    assert_eq!(fixture.current_path(), OLD_PATH);
+    assert_eq!(journal(&config).unwrap().phase, Phase::RolledBack);
+}
+
+#[test]
+fn the_declaration_is_signed_into_the_release_and_the_promote_flag_writes_it() {
+    // Part of the identity: the same artifact with and without the declaration are two releases.
+    let fixture = Fixture::new("nr-signed", None);
+    let origin = Origin::new(&fixture);
+    let plain = origin.promote(NEW_PATH, 1, None, None, "2026-12-18T10:00:00Z");
+    let declared = origin.promote(
+        NEW_PATH,
+        1,
+        Some(storage_change()),
+        plain.deployment_set_id.clone(),
+        "2026-12-18T10:05:00Z",
+    );
+    assert_ne!(plain.deployment_set_id, declared.deployment_set_id);
+
+    let parsed = nixdeploy::promote::parse_args(
+        &[
+            "--targets",
+            "t.json",
+            "--origin",
+            "o",
+            "--expected-base",
+            "none",
+            "--signing-key-file",
+            "k",
+            "--request-id",
+            "r1",
+            "--result",
+            "r.json",
+            "--no-return",
+            "host-a/nixos=switch:wait for the storage writer",
+        ]
+        .map(String::from),
+    )
+    .expect("parse");
+    assert_eq!(parsed.no_return.len(), 1);
+    assert_eq!(parsed.no_return[0].host, "host-a");
+    assert_eq!(
+        parsed.no_return[0].declaration,
+        TransitionDeclaration {
+            no_return_from: NoReturnPoint::Switch,
+            needs: Some("wait for the storage writer".to_string()),
+        }
+    );
+    for bad in [
+        "host-a/nixos=never",
+        "host-a=switch",
+        "host-a/nixos=switch:",
+        "=switch",
+    ] {
+        let result = nixdeploy::promote::parse_args(
+            &[
+                "--targets",
+                "t.json",
+                "--origin",
+                "o",
+                "--expected-base",
+                "none",
+                "--signing-key-file",
+                "k",
+                "--request-id",
+                "r1",
+                "--result",
+                "r.json",
+                "--no-return",
+                bad,
+            ]
+            .map(String::from),
+        );
+        assert!(result.is_err(), "{bad} must be a usage error");
+    }
+}

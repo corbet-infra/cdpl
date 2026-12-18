@@ -2087,6 +2087,7 @@ mod tests {
             artifact: artifact(byte),
             boot: Some(ReleaseBootSpec::None),
             allow_units: Vec::new(),
+            transition: None,
         }
     }
 
