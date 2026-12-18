@@ -232,7 +232,8 @@ pub fn stage_rejects_target(stage: Stage) -> bool {
         // must not halt a rollout the way a rolled-back activation does.
         | Stage::Realize
         | Stage::HealthCheckUnavailable
-        | Stage::BootReconcile => false,
+        | Stage::BootReconcile
+        | Stage::Transition => false,
     }
 }
 

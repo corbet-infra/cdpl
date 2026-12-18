@@ -28,12 +28,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::activate;
 use crate::atomicfile;
+use crate::contract::Contract;
 use crate::delta::{self, LocalStore, NarinfoSource};
 use crate::hold;
 use crate::manifest::{self, Backend, BootRole, Fetcher, HttpFetcher};
 use crate::metrics::{self, MetricsConfig, RunReport};
 use crate::outcome::{HeldReason, Outcome, RefusedReason, Stage};
 use crate::report::{self, Report, ReportConfig, REPORT_VERSION};
+use crate::transition::{self, Journal, Phase};
 
 /// The receiver's on-disk config. Policy field names and nesting deliberately mirror
 /// `nixdeploy.receiver`'s own option paths in `modules/default.nix` (`manifest.url`,
@@ -600,29 +602,52 @@ fn resolve_shipped_gate(
     env: &dyn Env,
     target: &str,
 ) -> Result<Vec<String>, String> {
+    Ok(resolve_shipped(cfg, env, target)?.gate)
+}
+
+/// What a closure says about how it is to be judged: its gate commands and, when it declares
+/// one, its contract (`contract.rs`).
+struct Shipped {
+    gate: Vec<String>,
+    contract: Option<Contract>,
+}
+
+/// `resolve_shipped_gate` with the contract as well.
+fn resolve_shipped(cfg: &ReceiverConfig, env: &dyn Env, target: &str) -> Result<Shipped, String> {
     let shipped = env.shipped_config(cfg, target)?;
-    shipped_gate(cfg, target, shipped)
+    judge_shipped(cfg, target, shipped)
 }
 
 /// `resolve_shipped_gate` once the file has been read (`None`: the closure carries none).
+#[cfg(test)]
 fn shipped_gate(
     cfg: &ReceiverConfig,
     target: &str,
     shipped: Option<String>,
 ) -> Result<Vec<String>, String> {
+    Ok(judge_shipped(cfg, target, shipped)?.gate)
+}
+
+fn judge_shipped(
+    cfg: &ReceiverConfig,
+    target: &str,
+    shipped: Option<String>,
+) -> Result<Shipped, String> {
     // Only what judging needs. Everything else in the target's config is the target's own
     // business and may legitimately be newer than this binary.
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct Shipped {
+    struct Doc {
         plane: ReceiverPlane,
         health_gate: Vec<String>,
+        #[serde(default)]
+        contract: Option<Contract>,
     }
 
     let place = shipped_config_path(cfg.plane.backend);
     let text =
         shipped.ok_or_else(|| format!("{:?} carries no receiver config at {}", target, place))?;
-    let shipped: Shipped = serde_json::from_str(&text).map_err(|e| {
+    let shipped: Doc = serde_json::from_str(&text).map_err(|e| {
         format!(
             "the receiver config {:?} carries at {} does not state its plane and health gate: {}",
             target, place, e
@@ -645,7 +670,10 @@ fn shipped_gate(
             cfg.plane.identity
         ));
     }
-    Ok(shipped.health_gate)
+    Ok(Shipped {
+        gate: shipped.health_gate,
+        contract: shipped.contract,
+    })
 }
 
 fn local_system() -> String {
@@ -700,6 +728,18 @@ pub fn run_with(config_path: &Path, env: &dyn Env) -> Outcome {
     let config_digest = fs::read(config_path)
         .ok()
         .map(|bytes| crate::release::digest_id(&bytes));
+
+    // One run at a time per plane: a second receiver process (a hand-run `receive` beside the
+    // timer's, the watcher beside either) waits here instead of racing the transition journal.
+    let _run_lock = match transition::RunLock::acquire(&cfg) {
+        Ok(lock) => lock,
+        Err(detail) => {
+            return Outcome::Failed {
+                stage: Stage::State,
+                detail,
+            }
+        }
+    };
 
     let owed = match load_reimage_owed(&cfg) {
         Ok(owed) => owed,
@@ -1239,16 +1279,165 @@ enum AttemptResult {
     NotStarted(Outcome),
     /// The command ran and the activation is not complete; the string says how.
     Failed(String),
+    /// A switch was handed to its own unit and that unit did not report a result. Nothing is
+    /// known about the machine, so nothing is rolled back and nothing is pinned: the journal
+    /// stays open and the next run continues the same transition. The run ends with this
+    /// outcome.
+    Unfinished(Outcome),
 }
 
-fn attempt_activation(cfg: &ReceiverConfig, target: &str) -> AttemptResult {
-    match activate::activate(&cfg.activation, target) {
+/// The activation result the switch unit recorded in the journal (`switch.rs`), shaped like the
+/// result of running `activate` directly so one classification serves both.
+fn attempt_from_journal(
+    tx: &Journal,
+) -> Result<activate::ActivationAttempt, activate::ActivationError> {
+    use activate::{ActivationAttempt, ActivationError, AdapterError, RawCommandResult};
+    if !tx.switch_ran {
+        return Err(ActivationError::Prepare(AdapterError::Spawn(
+            "activate".to_string(),
+            tx.detail
+                .clone()
+                .unwrap_or_else(|| "the activation command could not be started".to_string()),
+        )));
+    }
+    let raw = RawCommandResult::Ran {
+        exit_code: tx.switch_exit,
+        success: tx.switch_ok,
+    };
+    match &tx.observed_path {
+        Some(observed) => Ok(ActivationAttempt {
+            raw,
+            became: observed == &tx.target,
+            observed_path: observed.clone(),
+        }),
+        None => Err(ActivationError::Observe {
+            raw,
+            error: AdapterError::Spawn(
+                "currentPath".to_string(),
+                tx.detail
+                    .clone()
+                    .unwrap_or_else(|| "the path afterwards was not recorded".to_string()),
+            ),
+        }),
+    }
+}
+
+/// Hands the switch to its own unit and reads the result from the journal. `Err` means the unit
+/// did not report one (it could not be started, was killed, or is still running when the
+/// supervisor command gave up waiting): the caller must treat the machine as unknown.
+fn run_supervised(
+    cfg: &ReceiverConfig,
+    tx: &mut Journal,
+    supervisor: &str,
+) -> Result<Result<activate::ActivationAttempt, activate::ActivationError>, String> {
+    let raw = activate::run_with_arguments(supervisor, &[])
+        .map_err(|e| format!("running the switch supervisor: {}", e))?;
+    match transition::load(cfg)? {
+        Some(journal)
+            if journal.transition_id == tx.transition_id && journal.phase == Phase::Switched =>
+        {
+            *tx = journal;
+            Ok(attempt_from_journal(tx))
+        }
+        Some(journal) if journal.transition_id == tx.transition_id => Err(format!(
+            "the switch supervisor {} but the transition journal is still in phase {:?}",
+            raw, journal.phase
+        )),
+        Some(_) => Err(format!(
+            "the switch supervisor {} and the transition journal now belongs to another transition",
+            raw
+        )),
+        None => Err(format!(
+            "the switch supervisor {} and the transition journal is gone",
+            raw
+        )),
+    }
+}
+
+/// Records that the transition ended in `phase`, best effort: a transition that has ended
+/// is not undone by a journal that cannot say so (the next run then resumes it, finds the
+/// target pinned or healthy and closes it).
+fn close_transition(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal, phase: Phase) {
+    tx.phase = phase;
+    if let Err(detail) = transition::store(cfg, tx, env.now_unix()) {
+        eprintln!(
+            "nixdeploy: receive: could not record the end of the transition ({:?}): {}",
+            phase, detail
+        );
+    }
+}
+
+/// Runs the switch once: the journal says `switching` BEFORE anything changes, the activation
+/// runs (as this process's child, or under the switch unit when the adapter declares a
+/// supervisor), and the journal says `switched` with the result.
+fn attempt_activation(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal) -> AttemptResult {
+    tx.phase = Phase::Switching;
+    tx.attempts += 1;
+    tx.switch_ran = false;
+    tx.switch_exit = None;
+    tx.switch_ok = false;
+    tx.observed_path = None;
+    tx.detail = None;
+    if let Err(detail) = transition::store(cfg, tx, env.now_unix()) {
+        return AttemptResult::NotStarted(Outcome::Failed {
+            stage: Stage::State,
+            detail: format!("{}; nothing was activated", detail),
+        });
+    }
+
+    let result = match cfg.activation.supervisor.as_deref() {
+        Some(supervisor) => match run_supervised(cfg, tx, supervisor) {
+            Ok(result) => result,
+            Err(detail) => {
+                return AttemptResult::Unfinished(Outcome::Failed {
+                    stage: Stage::Transition,
+                    detail: format!(
+                        "activating {:?}: {}; the machine is left as it is and the next run \
+                         continues this transition (journal {})",
+                        tx.target,
+                        detail,
+                        transition::journal_path(cfg).display()
+                    ),
+                });
+            }
+        },
+        None => {
+            let result = activate::activate(&cfg.activation, &tx.target);
+            match &result {
+                Ok(attempt) => {
+                    tx.switch_ran = attempt.raw.ran();
+                    tx.switch_exit = attempt.raw.exit_code();
+                    tx.switch_ok = attempt.raw.succeeded();
+                    tx.observed_path = Some(attempt.observed_path.clone());
+                }
+                Err(activate::ActivationError::Observe { raw, error }) => {
+                    tx.switch_ran = raw.ran();
+                    tx.switch_exit = raw.exit_code();
+                    tx.switch_ok = raw.succeeded();
+                    tx.detail = Some(error.to_string());
+                }
+                Err(activate::ActivationError::Prepare(error)) => {
+                    tx.detail = Some(error.to_string());
+                }
+            }
+            tx.phase = Phase::Switched;
+            if let Err(detail) = transition::store(cfg, tx, env.now_unix()) {
+                eprintln!(
+                    "nixdeploy: receive: could not record the result of the switch: {}",
+                    detail
+                );
+            }
+            result
+        }
+    };
+
+    match result {
         Ok(attempt) if attempt.succeeded() => AttemptResult::Succeeded,
         Ok(attempt) => {
             let detail = format!(
                 "activate command {}, currentPath afterward is {:?}, want {:?}; activation \
                  requires both a zero exit and the exact target path",
-                attempt.raw, attempt.observed_path, target
+                attempt.raw, attempt.observed_path, tx.target
             );
             // Once the actuator process ran, unchanged currentPath does NOT prove unchanged
             // machine state: adapters register profiles before switching, and some backends
@@ -1341,13 +1530,20 @@ fn lift_pin_after_retry(
 fn activate_with_retry(
     cfg: &ReceiverConfig,
     env: &dyn Env,
-    target: &str,
-    previous: &str,
+    tx: &mut Journal,
     recheck: &dyn Fn() -> Result<String, String>,
 ) -> ActivationRun {
-    let first_failure = match attempt_activation(cfg, target) {
+    let target = tx.target.clone();
+    let target = target.as_str();
+    let previous = tx.predecessor.clone();
+    let previous = previous.as_str();
+    let first_failure = match attempt_activation(cfg, env, tx) {
         AttemptResult::Succeeded => return ActivationRun::Activated { retried: None },
-        AttemptResult::NotStarted(outcome) => return ActivationRun::Ended(outcome),
+        AttemptResult::NotStarted(outcome) => {
+            close_transition(cfg, env, tx, Phase::RolledBack);
+            return ActivationRun::Ended(outcome);
+        }
+        AttemptResult::Unfinished(outcome) => return ActivationRun::Ended(outcome),
         AttemptResult::Failed(detail) => detail,
     };
 
@@ -1358,6 +1554,7 @@ fn activate_with_retry(
         Ok(Some(rb)) if rb.raw.succeeded() && rb.observed_path == previous
     );
     if !cfg.retry_failed_activation || pin_result.is_err() || !exact {
+        close_transition(cfg, env, tx, Phase::RolledBack);
         return ActivationRun::Ended(rejection_outcome(
             cfg,
             target,
@@ -1375,6 +1572,12 @@ fn activate_with_retry(
          target stays pinned while the same target is retried once in {} s",
         target, first_failure, previous, pause
     );
+    // The machine is back on the predecessor and nothing is running: a crash during the pause
+    // must resume as "never started", not as a half-done switch.
+    tx.phase = Phase::Intent;
+    if let Err(detail) = transition::store(cfg, tx, env.now_unix()) {
+        eprintln!("nixdeploy: receive: could not record the pause: {}", detail);
+    }
     env.pause(ACTIVATION_RETRY_PAUSE);
 
     // The pointer may have moved during the pause: retry only what the verified manifest names now.
@@ -1390,6 +1593,7 @@ fn activate_with_retry(
                 "nixdeploy: receive: {}; no retry, the run starts over for the new target",
                 detail
             );
+            close_transition(cfg, env, tx, Phase::RolledBack);
             return ActivationRun::PointerMoved { detail };
         }
         Err(error) => {
@@ -1397,6 +1601,7 @@ fn activate_with_retry(
                 Ok(()) => "the target is not pinned, the next run starts over".to_string(),
                 Err(detail) => format!("its pin could not be lifted either: {}", detail),
             };
+            close_transition(cfg, env, tx, Phase::RolledBack);
             return ActivationRun::Ended(Outcome::Failed {
                 stage: Stage::Manifest,
                 detail: format!(
@@ -1408,7 +1613,7 @@ fn activate_with_retry(
         }
     }
 
-    match attempt_activation(cfg, target) {
+    match attempt_activation(cfg, env, tx) {
         AttemptResult::Succeeded => {
             if let Err(outcome) = lift_pin_after_retry(cfg, target, &first_failure) {
                 return ActivationRun::Ended(outcome);
@@ -1423,6 +1628,7 @@ fn activate_with_retry(
             }
         }
         AttemptResult::NotStarted(Outcome::Failed { stage, detail }) => {
+            close_transition(cfg, env, tx, Phase::RolledBack);
             ActivationRun::Ended(Outcome::Failed {
                 stage,
                 detail: format!(
@@ -1432,18 +1638,26 @@ fn activate_with_retry(
                 ),
             })
         }
-        AttemptResult::NotStarted(outcome) => ActivationRun::Ended(outcome),
-        AttemptResult::Failed(second) => ActivationRun::Ended(reject_and_rollback(
-            cfg,
-            env,
-            target,
-            previous,
-            Stage::Activate,
-            format!(
-                "{}; rolled back exactly and retried once after {} s: {}",
-                first_failure, pause, second
-            ),
-        )),
+        AttemptResult::NotStarted(outcome) => {
+            close_transition(cfg, env, tx, Phase::RolledBack);
+            ActivationRun::Ended(outcome)
+        }
+        AttemptResult::Unfinished(outcome) => ActivationRun::Ended(outcome),
+        AttemptResult::Failed(second) => {
+            let outcome = reject_and_rollback(
+                cfg,
+                env,
+                target,
+                previous,
+                Stage::Activate,
+                format!(
+                    "{}; rolled back exactly and retried once after {} s: {}",
+                    first_failure, pause, second
+                ),
+            );
+            close_transition(cfg, env, tx, Phase::RolledBack);
+            ActivationRun::Ended(outcome)
+        }
     }
 }
 
@@ -1646,7 +1860,226 @@ fn converge(
     measured: &mut Measured,
     config_digest: Option<&str>,
 ) -> Outcome {
+    // A transition that was started and not finished is finished first, before any publication
+    // is read: no other target is accepted while the machine is in the middle of one.
+    if let Err(outcome) = resume_transition(cfg, env) {
+        return outcome;
+    }
     converge_following(cfg, env, measured, config_digest, true)
+}
+
+/// Finishes what an earlier run (or an earlier boot) left unfinished.
+///
+/// `Ok(())` means there is nothing unfinished any more and the run may go on to read the
+/// publication; `Err(outcome)` ends the run, with the journal still open when the transition
+/// could not be finished (the next run tries again).
+///
+/// Everything here goes FORWARD. A journal in phase `intent` never changed the machine and is
+/// simply closed; one in any later phase gets its target activated again (which completes a
+/// switch that was cut short) and judged by its own gate, exactly as a first attempt would be.
+fn resume_transition(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Outcome> {
+    let journal = transition::load(cfg).map_err(|detail| Outcome::Failed {
+        stage: Stage::Transition,
+        detail,
+    })?;
+    let Some(mut tx) = journal.filter(|journal| journal.phase.is_unfinished()) else {
+        return complete_pending_switch(cfg, env);
+    };
+
+    let current = activate::current_path(&cfg.activation).map_err(|e| Outcome::Failed {
+        stage: Stage::Activate,
+        detail: format!(
+            "reading currentPath to resume the unfinished transition to {:?}: {}",
+            tx.target, e
+        ),
+    })?;
+
+    if tx.phase == Phase::Intent && current != tx.target {
+        close_transition(cfg, env, &mut tx, Phase::RolledBack);
+        eprintln!(
+            "nixdeploy: receive: the transition to {:?} was decided but never started; closed",
+            tx.target
+        );
+        return Ok(());
+    }
+    // A rejected, pinned target was already dealt with (rolled back, or reported by the run
+    // that pinned it): the process died between that and the journal's last write. The pin
+    // keeps the target from coming back; the run goes on to report it.
+    if matches!(load_rejected_target(cfg), Ok(Some(pin)) if pin.target == tx.target) {
+        close_transition(cfg, env, &mut tx, Phase::RolledBack);
+        eprintln!(
+            "nixdeploy: receive: the transition to {:?} had been rejected and rolled back; closed",
+            tx.target
+        );
+        return Ok(());
+    }
+
+    eprintln!(
+        "nixdeploy: receive: resuming the unfinished transition to {:?} (phase {:?}, started at {})",
+        tx.target, tx.phase, tx.started_at
+    );
+    env.realize(cfg, &tx.target)
+        .map_err(|detail| Outcome::Failed {
+            stage: Stage::Realize,
+            detail: format!(
+                "could not make the target {:?} of the unfinished transition present: {}; the \
+             transition stays open",
+                tx.target, detail
+            ),
+        })?;
+    let shipped = resolve_shipped(cfg, env, &tx.target).map_err(|detail| Outcome::Failed {
+        stage: Stage::Transition,
+        detail: format!(
+            "the target {:?} of the unfinished transition cannot be judged: {}; the transition \
+             stays open",
+            tx.target, detail
+        ),
+    })?;
+
+    // A switch that already ended well and left the machine on the target needs no second run.
+    let done = matches!(tx.phase, Phase::Switched | Phase::Verifying)
+        && tx.switch_ok
+        && tx.observed_path.as_deref() == Some(tx.target.as_str())
+        && current == tx.target;
+    if !done {
+        match attempt_activation(cfg, env, &mut tx) {
+            AttemptResult::Succeeded => {}
+            AttemptResult::NotStarted(outcome) | AttemptResult::Unfinished(outcome) => {
+                return Err(outcome)
+            }
+            AttemptResult::Failed(detail) => {
+                return Err(fail_transition(cfg, env, &mut tx, Stage::Activate, detail));
+            }
+        }
+    }
+    finish_transition(cfg, env, &mut tx, &shipped)
+}
+
+/// Judges the machine after a switch and closes the transition: gate passed -> `completed`;
+/// failed -> `fail_transition`.
+fn finish_transition(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    tx: &mut Journal,
+    shipped: &Shipped,
+) -> Result<(), Outcome> {
+    tx.phase = Phase::Verifying;
+    if let Err(detail) = transition::store(cfg, tx, env.now_unix()) {
+        eprintln!(
+            "nixdeploy: receive: could not record the start of verification: {}",
+            detail
+        );
+    }
+    match activate::run_health_gate(&shipped.gate) {
+        activate::HealthGateOutcome::Passed => {
+            close_transition(cfg, env, tx, Phase::Completed);
+            Ok(())
+        }
+        activate::HealthGateOutcome::Unavailable { command, detail } => {
+            close_transition(cfg, env, tx, Phase::Completed);
+            Err(Outcome::Failed {
+                stage: Stage::HealthCheckUnavailable,
+                detail: format!(
+                    "health gate command {:?} could not run: {} -- closure {} left active, unverified",
+                    command, detail, tx.target
+                ),
+            })
+        }
+        activate::HealthGateOutcome::Failed { command, detail } => Err(fail_transition(
+            cfg,
+            env,
+            tx,
+            Stage::HealthCheckFailed,
+            format!("health gate command {:?} failed ({})", command, detail),
+        )),
+    }
+}
+
+/// A transition that could not be finished forward. Today every target may go backward: the
+/// target is pinned and the predecessor restored, exactly as for a first attempt. A transition
+/// whose target IS its predecessor (completing a switch somebody else started) has nothing to go
+/// back to and stays open.
+fn fail_transition(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    tx: &mut Journal,
+    stage: Stage,
+    detail: String,
+) -> Outcome {
+    if tx.target == tx.predecessor {
+        tx.needs = Some(
+            "the interrupted switch could not be completed; it is retried on every run".to_string(),
+        );
+        tx.detail = Some(detail.clone());
+        close_transition(cfg, env, tx, Phase::Blocked);
+        return Outcome::Failed {
+            stage: Stage::Transition,
+            detail,
+        };
+    }
+    let target = tx.target.clone();
+    let predecessor = tx.predecessor.clone();
+    let outcome = reject_and_rollback(cfg, env, &target, &predecessor, stage, detail);
+    close_transition(cfg, env, tx, Phase::RolledBack);
+    outcome
+}
+
+/// An interrupted switch can leave work behind with no journal at all (the process that started
+/// it predates the journal, or the journal was lost). The adapter's `pending` probe says so; the
+/// active closure is then activated again, which completes that work, and judged by its gate.
+fn complete_pending_switch(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Outcome> {
+    let Some(probe) = cfg.activation.pending.as_deref() else {
+        return Ok(());
+    };
+    match activate::probe(probe) {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(detail) => {
+            eprintln!(
+                "nixdeploy: receive: the pending-switch probe could not run ({}); assuming nothing is pending",
+                detail
+            );
+            return Ok(());
+        }
+    }
+    let current = activate::current_path(&cfg.activation).map_err(|e| Outcome::Failed {
+        stage: Stage::Activate,
+        detail: format!(
+            "reading currentPath to complete an interrupted switch: {}",
+            e
+        ),
+    })?;
+    eprintln!(
+        "nixdeploy: receive: an interrupted switch left work behind; completing it for {:?}",
+        current
+    );
+    env.realize(cfg, &current)
+        .map_err(|detail| Outcome::Failed {
+            stage: Stage::Realize,
+            detail: format!(
+                "completing an interrupted switch for {:?}: {}",
+                current, detail
+            ),
+        })?;
+    let shipped = resolve_shipped(cfg, env, &current).map_err(|detail| Outcome::Failed {
+        stage: Stage::Transition,
+        detail: format!(
+            "completing an interrupted switch: the active closure {:?} cannot be judged: {}",
+            current, detail
+        ),
+    })?;
+    let mut tx = Journal::intent(cfg, &current, &current, None, env.now_unix());
+    if let Some(contract) = &shipped.contract {
+        tx.expected_mounts = contract.mounts.clone();
+        tx.must_return = contract.must_return.clone();
+    }
+    match attempt_activation(cfg, env, &mut tx) {
+        AttemptResult::Succeeded => finish_transition(cfg, env, &mut tx, &shipped),
+        AttemptResult::NotStarted(outcome) | AttemptResult::Unfinished(outcome) => Err(outcome),
+        AttemptResult::Failed(detail) => {
+            Err(fail_transition(cfg, env, &mut tx, Stage::Activate, detail))
+        }
+    }
 }
 
 /// What one run learned about the publication before deciding how much work is needed.
@@ -1928,8 +2361,8 @@ fn converge_following(
     // untouched. Not pinned, like every other compatibility refusal: the answer is a fixed
     // property of the immutable target, costs one file read per tick, and a read error that
     // was transient must not condemn the target for good.
-    let target_gate = match resolve_shipped_gate(cfg, env, &target.store_path) {
-        Ok(gate) => gate,
+    let target_shipped = match resolve_shipped(cfg, env, &target.store_path) {
+        Ok(shipped) => shipped,
         Err(detail) => {
             return Outcome::Failed {
                 stage: Stage::Compatibility,
@@ -1966,7 +2399,26 @@ fn converge_following(
         .map(|(t, _)| t.store_path)
         .map_err(|e| e.to_string())
     };
-    let retried = match activate_with_retry(cfg, env, &target.store_path, &current, &recheck) {
+    // Intent is recorded before anything changes: from here on, a machine that loses this
+    // process (an operator stopping the unit, a power cut) finds out what it was doing.
+    let mut tx = Journal::intent(
+        cfg,
+        &target.store_path,
+        &current,
+        target.deployment_set_id.clone(),
+        env.now_unix(),
+    );
+    if let Some(contract) = &target_shipped.contract {
+        tx.expected_mounts = contract.mounts.clone();
+        tx.must_return = contract.must_return.clone();
+    }
+    if let Err(detail) = transition::store(cfg, &mut tx, env.now_unix()) {
+        return Outcome::Failed {
+            stage: Stage::State,
+            detail: format!("{}; nothing was activated", detail),
+        };
+    }
+    let retried = match activate_with_retry(cfg, env, &mut tx, &recheck) {
         ActivationRun::Activated { retried } => retried,
         ActivationRun::Ended(outcome) => return outcome,
         ActivationRun::PointerMoved { detail } => {
@@ -1983,8 +2435,16 @@ fn converge_following(
         }
     };
 
-    match activate::run_health_gate(&target_gate) {
+    tx.phase = Phase::Verifying;
+    if let Err(detail) = transition::store(cfg, &mut tx, env.now_unix()) {
+        eprintln!(
+            "nixdeploy: receive: could not record the start of verification: {}",
+            detail
+        );
+    }
+    match activate::run_health_gate(&target_shipped.gate) {
         activate::HealthGateOutcome::Passed => {
+            close_transition(cfg, env, &mut tx, Phase::Completed);
             if rejected.is_some() {
                 if let Err(detail) = clear_rejected_target(cfg) {
                     return Outcome::Failed {
@@ -2022,22 +2482,32 @@ fn converge_following(
         // about whether the new closure is healthy, and reverting healthy work because a
         // health-check command had a typo is the exact incident `outcome::Stage`'s doc
         // exists to prevent.
-        activate::HealthGateOutcome::Unavailable { command, detail } => Outcome::Failed {
-            stage: Stage::HealthCheckUnavailable,
-            detail: format!(
-                "health gate command {:?} could not run: {} -- closure {} left active, unverified",
-                command, detail, target.store_path
-            ),
-        },
+        activate::HealthGateOutcome::Unavailable { command, detail } => {
+            // The activation is over and nothing says it went wrong: the closure stays active
+            // and the next ticks judge it again as the active closure. An open journal here
+            // would re-run the switch on every tick for a probe that cannot run.
+            close_transition(cfg, env, &mut tx, Phase::Completed);
+            Outcome::Failed {
+                stage: Stage::HealthCheckUnavailable,
+                detail: format!(
+                    "health gate command {:?} could not run: {} -- closure {} left active, unverified",
+                    command, detail, target.store_path
+                ),
+            }
+        }
 
-        activate::HealthGateOutcome::Failed { command, detail } => reject_and_rollback(
-            cfg,
-            env,
-            &target.store_path,
-            &current,
-            Stage::HealthCheckFailed,
-            format!("health gate command {:?} failed ({})", command, detail),
-        ),
+        activate::HealthGateOutcome::Failed { command, detail } => {
+            let outcome = reject_and_rollback(
+                cfg,
+                env,
+                &target.store_path,
+                &current,
+                Stage::HealthCheckFailed,
+                format!("health gate command {:?} failed ({})", command, detail),
+            );
+            close_transition(cfg, env, &mut tx, Phase::RolledBack);
+            outcome
+        }
     }
 }
 

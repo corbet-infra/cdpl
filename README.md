@@ -41,6 +41,21 @@ A release is cut by dispatching the release workflow (`.forgejo/workflows/releas
 The receiver starts `nix`, `nix-store` and the activation commands of the machine by name or by configured path. A release
 is built from the tagged commit by `.ci/release-build.sh`, only when one is dispatched. A deployment consumes a release by pinning its version and the checksum from `SHA256SUMS`; the deployer repository `nixdeploy` fetches the files and verifies them. The changes of each release are in [CHANGELOG.md](CHANGELOG.md).
 
+## Transitions
+
+A state-changing activation is a journaled transition, not one instant. Before it changes anything the receiver writes
+`transition-<plane>.json` in its state directory: the target, the predecessor, the deployment set, the phase
+(`intent`, `switching`, `switched`, `verifying`, then `completed`, `rolledBack` or `blocked`), the mounts the target expects and the
+services that must return. At the start of every run an unfinished journal is finished FORWARD before any publication is read:
+`intent` (nothing started) is closed, a later phase has its target activated again (which also completes a switch that was cut
+short) and judged by its own gate.
+
+`activation.supervisor` is a command that runs the switch under a unit of its own and waits (for example
+`systemctl start --wait <unit>` of a unit whose `ExecStart` is `nixdeploy switch -config <config>`). The receiver then reads the
+result from the journal; stopping the receiver stops only the waiting. `activation.pending` is a probe (exit 0 = an interrupted
+switch left work behind) that makes the receiver complete such a switch before it accepts any target. Without either option the
+receiver spawns `activate` itself, as before, and still journals.
+
 ## The publisher as a subcommand (not done)
 
 The queue worker stays Python until it is rewritten on its own (one unit, its tests as the contract). A Rust

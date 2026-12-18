@@ -20,6 +20,7 @@ use nixdeploy::promote;
 use nixdeploy::publish;
 use nixdeploy::receive;
 use nixdeploy::rollout;
+use nixdeploy::switch;
 use nixdeploy::verify_release;
 use nixdeploy::{notify, watch};
 
@@ -43,6 +44,7 @@ fn main() -> ExitCode {
         "rollout" => rollout_main(rest),
         "notify" => notify_main(rest),
         "watch" => watch_main(rest),
+        "switch" => switch_main(rest),
         "recover" => recover_main(rest),
         "verify-release" => verify_release_main(rest),
         // The release check asks the shipped binary which version it is.
@@ -214,6 +216,21 @@ fn watch_main(args: &[String]) -> ExitCode {
     watch::run(&config_path)
 }
 
+fn switch_main(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", switch::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let config_path = receive::parse_args(args);
+    match switch::run(&config_path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(detail) => {
+            eprintln!("nixdeploy switch: {}", detail);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn publish_main(args: &[String]) -> ExitCode {
     let parsed = match publish::parse_args(args) {
         Ok(a) => a,
@@ -281,6 +298,10 @@ nixdeploy -- deliver a prebuilt closure to a machine that did not build it.
       Hold a subscription to `notify.url` from the receiver config and run the
       ordinary receive pipeline on every event. Reconnect + one head read is the
       fallback, so no timer is required.
+
+  nixdeploy switch -config PATH
+      The body of the switch unit: runs the activation recorded in the transition
+      journal and records the result there. Started by the receiver, not by hand.
 
   nixdeploy verify-release --release FILE --public-key KEY
       Verify a signed release and print every Nix store root it names.";

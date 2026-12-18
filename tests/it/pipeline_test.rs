@@ -80,7 +80,7 @@ impl Fetcher for FileFetcher {
 }
 
 struct FakeStore {
-    present: HashSet<String>,
+    pub(crate) present: HashSet<String>,
     unanswerable: Option<String>,
 }
 
@@ -112,7 +112,7 @@ pub(crate) struct TestEnv {
     pub(crate) hostname: String,
     pub(crate) fetcher: Box<dyn Fetcher>,
     /// Paths this machine's store already holds.
-    present: HashSet<String>,
+    pub(crate) present: HashSet<String>,
     /// What the substituter says everything else costs.
     sizes: HashMap<String, Narinfo>,
     /// Every path `delta_sources` was asked to build sources for, so a test can prove the
@@ -1298,22 +1298,18 @@ fn a_pin_that_cannot_be_lifted_after_a_successful_retry_fails_closed() {
     let (config, receiver_state, attempts, _pin_seen, _rollbacks, health_attempts) =
         fixture.flaky_activation_config(1);
     let env = fixture.env(None);
-    // root ignores directory permissions: then this failure cannot be staged here
-    fs::set_permissions(&receiver_state, fs::Permissions::from_mode(0o555)).unwrap();
-    let writable = fs::write(receiver_state.join("probe"), b"").is_ok();
-    fs::set_permissions(&receiver_state, fs::Permissions::from_mode(0o755)).unwrap();
-    if writable {
-        eprintln!("skipped: running as root, a read-only directory does not stop removals");
-        return;
-    }
     let state_dir = receiver_state.clone();
-    // the pin is in place while the receiver waits; then its directory stops accepting removals
+    // the pin is in place while the receiver waits; then it becomes something `remove_file`
+    // cannot remove (a non-empty directory), whoever runs the test, while the rest of the state
+    // directory (the transition journal) stays writable
     *env.on_pause.borrow_mut() = Some(Box::new(move || {
-        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let pin = state_dir.join("rejected-target-nixos.json");
+        fs::remove_file(&pin).unwrap();
+        fs::create_dir(&pin).unwrap();
+        fs::write(pin.join("keep"), b"").unwrap();
     }));
 
     let outcome = nixdeploy::receive::run_with(&config, &env);
-    fs::set_permissions(&receiver_state, fs::Permissions::from_mode(0o755)).unwrap();
     match &outcome {
         Outcome::Failed { stage, detail } => {
             assert_eq!(*stage, Stage::State);

@@ -243,6 +243,12 @@ pub enum Stage {
     /// manifest. The system activation is deliberately left in place: this failure says
     /// that boot durability is not yet converged, not that the running system is unhealthy.
     BootReconcile,
+    /// An unfinished transition (`transition.rs`) stands in the way: the journal could not be
+    /// read or written, the switch that was started did not report a result, or an interrupted
+    /// switch could not be completed. The receiver accepts no other target until the transition
+    /// is over, and it does not guess: the machine is left as it is and the next run continues
+    /// the same transition forward.
+    Transition,
     /// A partial activation or health failure was followed by a rollback command that did
     /// not both exit zero and restore the exact pre-activation closure (or no rollback is
     /// configured). The most urgent `Failed` stage: the target is pinned, but the machine's

@@ -35,6 +35,19 @@ pub struct ActivationAdapter {
     /// would disturb. See `preflight` below and `nixdeploy.receiver.holdUnits`.
     #[serde(default)]
     pub preflight: Option<String>,
+    /// A command that runs the switch under a unit of its own and returns when it ended, e.g.
+    /// `systemctl start --wait nixdeploy-switch.service`. When set, the receiver records the
+    /// transition in its journal, runs this command INSTEAD of spawning `activate` as its own
+    /// child, and reads the result back from the journal (`switch.rs`). Stopping the receiver
+    /// then stops only the waiting, never the switch. Absent: the receiver spawns `activate`
+    /// itself, as before.
+    #[serde(default)]
+    pub supervisor: Option<String>,
+    /// A command that exits zero when an interrupted switch has left work behind (on NixOS:
+    /// the start and restart lists of a `switch-to-configuration` that did not finish). The
+    /// receiver completes such a switch before it accepts any target.
+    #[serde(default)]
+    pub pending: Option<String>,
 }
 
 #[derive(Debug)]
@@ -113,6 +126,15 @@ impl RawCommandResult {
     /// Whether the command ran AND exited zero.
     pub fn succeeded(&self) -> bool {
         matches!(self, RawCommandResult::Ran { success: true, .. })
+    }
+
+    /// The exit status the process ended with: `None` when it was killed by a signal or could
+    /// not be started.
+    pub fn exit_code(&self) -> Option<i32> {
+        match self {
+            RawCommandResult::Ran { exit_code, .. } => *exit_code,
+            RawCommandResult::CouldNotRun(_) => None,
+        }
     }
 
     /// Whether an actuator process actually started. Once it did, a non-zero exit or broken
@@ -354,6 +376,19 @@ pub fn run_health_gate(commands: &[String]) -> HealthGateOutcome {
     HealthGateOutcome::Passed
 }
 
+/// Runs a probe command: `Ok(true)` when it exits zero, `Ok(false)` when it exits non-zero,
+/// `Err` when it could not be run at all.
+pub fn probe(cmd: &str) -> Result<bool, String> {
+    let argv = tokenize(cmd)?;
+    let (bin, args) = argv
+        .split_first()
+        .ok_or_else(|| "empty command".to_string())?;
+    match Command::new(bin).args(args).status() {
+        Ok(status) => Ok(status.success()),
+        Err(e) => Err(format!("could not run: {}", e)),
+    }
+}
+
 /// Runs the operator's `holdWhile` guard. Zero means "the moment is right"; anything else
 /// holds. Unlike the health gate, a command that cannot run does NOT pass: an unanswerable
 /// "is it safe to switch now?" is not a yes (the same rule as `holdUnits`' preflight).
@@ -495,6 +530,8 @@ mod tests {
             current_path: sh("echo target-path"),
             rollback: None,
             preflight: None,
+            supervisor: None,
+            pending: None,
         };
         let attempt = activate(&adapter, "target-path").expect("activate should run");
         assert!(
@@ -521,6 +558,8 @@ mod tests {
             current_path: sh("echo old-path"),
             rollback: None,
             preflight: None,
+            supervisor: None,
+            pending: None,
         };
         let attempt = activate(&adapter, "new-path").expect("activate should run");
         assert!(!attempt.became);
@@ -535,6 +574,8 @@ mod tests {
             current_path: sh("echo target-path"),
             rollback: None,
             preflight: None,
+            supervisor: None,
+            pending: None,
         };
         let attempt = activate(&adapter, "target-path").expect("activate should run");
         assert!(attempt.succeeded());
@@ -576,6 +617,8 @@ mod tests {
             current_path: sh("true"),
             rollback: None,
             preflight: None,
+            supervisor: None,
+            pending: None,
         };
         let err = current_path(&adapter).unwrap_err();
         assert!(matches!(err, AdapterError::EmptyOutput(_)));
@@ -614,6 +657,8 @@ mod tests {
             current_path: "true".to_string(),
             rollback: None,
             preflight: None,
+            supervisor: None,
+            pending: None,
         };
         assert!(matches!(rollback(&adapter, "previous-path"), Ok(None)));
     }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- receiver: the transition journal (`transition-<plane>.json`). Before a state-changing activation the receiver records target, predecessor, phase, expected mounts and the services that must return; an unfinished journal is resumed forward at the start of the next run, before any other target is accepted. `activation.supervisor` runs the switch under a unit of its own (the new `nixdeploy switch` subcommand is its body), so stopping the receiver never abandons a switch; `activation.pending` lets the receiver complete a switch that was cut short. One receiver run at a time per plane (an advisory lock). New outcome stage `transition`.
 - receiver: `manifest.sources`, a list of manifest sources tried in order (http(s) URL, `file://` URL or absolute path); the first source whose bytes fetch and verify decides. `manifest.url` stays as the single-source spelling.
 
 ## 0.1.0

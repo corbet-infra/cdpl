@@ -21,6 +21,7 @@
 
 pub mod activate;
 pub mod atomicfile;
+pub mod contract;
 pub mod delta;
 pub mod hold;
 pub mod manifest;
@@ -33,6 +34,8 @@ pub mod receive;
 pub mod release;
 pub mod report;
 pub mod rollout;
+pub mod switch;
+pub mod transition;
 pub mod verify_release;
 pub mod watch;
 
