@@ -103,6 +103,14 @@ pub struct Contract {
     /// because a unit needs fifteen more seconds.
     #[serde(default = "default_settle_seconds")]
     pub settle_seconds: u64,
+    /// After a unit that must run is active, how long it must STAY active, without restarting,
+    /// before the contract passes it: a crash-looping unit is `active` for a moment between its
+    /// restarts, and a single glance (or the first `active` of a settle wait) would pass it.
+    /// Needs the state command to print `systemctl show` form (`ActiveState=`, `SubState=`,
+    /// `NRestarts=`) to see restarts; with a bare state word only the state is watched. 0 (the
+    /// default of a config that does not say) judges at the first sample.
+    #[serde(default)]
+    pub stable_seconds: u64,
     /// Where the mounts are read from. Defaults to `/proc/self/mountinfo`; a test points it at a
     /// file.
     #[serde(default)]
@@ -221,27 +229,7 @@ pub fn judge(
                 "the contract names units but declares no stateCommand to ask their state"
                     .to_string(),
             ),
-            Some(command) => {
-                let deadline = std::time::Instant::now()
-                    + std::time::Duration::from_secs(contract.settle_seconds);
-                for (unit, want) in &expected {
-                    let mut asked = activate::capture_with_arguments(command, &[unit]);
-                    // Still coming up: wait, bounded, for a unit that is expected to be running.
-                    while *want == ExpectedState::Active
-                        && matches!(&asked, Ok(state) if state == "activating")
-                        && std::time::Instant::now() < deadline
-                    {
-                        std::thread::sleep(SETTLE_POLL);
-                        asked = activate::capture_with_arguments(command, &[unit]);
-                    }
-                    match asked {
-                        Err(e) => verdict
-                            .unavailable
-                            .push(format!("the state of {} could not be read: {}", unit, e)),
-                        Ok(state) => judge_state(&mut verdict, unit, &state, *want),
-                    }
-                }
-            }
+            Some(command) => judge_units(contract, command, &expected, &mut verdict),
         }
     }
 
@@ -354,6 +342,167 @@ pub fn judge(
     }
 
     verdict
+}
+
+/// What a state command printed about one unit. `systemctl show --property
+/// ActiveState,SubState,NRestarts` prints `Key=Value` lines; a bare word is only the ActiveState.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnitState {
+    active: String,
+    sub: Option<String>,
+    restarts: Option<u64>,
+}
+
+impl UnitState {
+    fn parse(text: &str) -> UnitState {
+        if !text.contains('=') {
+            return UnitState {
+                active: text.trim().to_string(),
+                sub: None,
+                restarts: None,
+            };
+        }
+        let mut state = UnitState {
+            active: String::new(),
+            sub: None,
+            restarts: None,
+        };
+        for line in text.lines() {
+            match line.split_once('=') {
+                Some(("ActiveState", v)) => state.active = v.trim().to_string(),
+                Some(("SubState", v)) => state.sub = Some(v.trim().to_string()),
+                Some(("NRestarts", v)) => state.restarts = v.trim().parse().ok(),
+                _ => {}
+            }
+        }
+        state
+    }
+
+    fn running(&self) -> bool {
+        // `reloading` is a running service; `activating` is not yet one.
+        matches!(self.active.as_str(), "active" | "reloading")
+    }
+
+    /// `activating` with the sub-state `auto-restart` is not a start in progress: it is a service
+    /// that failed and is waiting out its restart delay.
+    fn crash_looping(&self) -> bool {
+        self.sub.as_deref() == Some("auto-restart")
+    }
+
+    fn coming_up(&self) -> bool {
+        self.active == "activating" && !self.crash_looping()
+    }
+}
+
+fn ask(command: &str, unit: &str) -> Result<UnitState, String> {
+    activate::capture_with_arguments(command, &[unit]).map(|text| UnitState::parse(&text))
+}
+
+/// Judges the state of every unit the contract names: wait (bounded) for units that are still
+/// coming up, then require every unit that must run to STAY running, without restarting, for the
+/// stable period; a unit in `auto-restart` or whose restart counter rises is crash-looping and
+/// fails, however briefly it looked active.
+fn judge_units(
+    contract: &Contract,
+    command: &str,
+    expected: &[(String, ExpectedState)],
+    verdict: &mut Verdict,
+) {
+    use std::time::{Duration, Instant};
+
+    let mut states: Vec<(String, ExpectedState, Result<UnitState, String>)> = expected
+        .iter()
+        .map(|(unit, want)| (unit.clone(), *want, ask(command, unit)))
+        .collect();
+
+    // Phase 1, settle: units that are still starting get a bounded wait. One deadline for all.
+    let settle_until = Instant::now() + Duration::from_secs(contract.settle_seconds);
+    while Instant::now() < settle_until
+        && states.iter().any(|(_, want, state)| {
+            *want == ExpectedState::Active && matches!(state, Ok(s) if s.coming_up())
+        })
+    {
+        std::thread::sleep(SETTLE_POLL);
+        for (unit, want, state) in &mut states {
+            if *want == ExpectedState::Active && matches!(state, Ok(s) if s.coming_up()) {
+                *state = ask(command, unit);
+            }
+        }
+    }
+
+    // Phase 2, stable: every unit that must run and runs now must keep running, unrestarted.
+    let mut unstable: Vec<(String, String)> = Vec::new();
+    if contract.stable_seconds > 0 {
+        let baseline: Vec<(String, Option<u64>)> = states
+            .iter()
+            .filter(|(_, want, state)| {
+                *want == ExpectedState::Active && matches!(state, Ok(s) if s.running())
+            })
+            .map(|(unit, _, state)| (unit.clone(), state.as_ref().ok().and_then(|s| s.restarts)))
+            .collect();
+        let stable_until = Instant::now() + Duration::from_secs(contract.stable_seconds);
+        'watch: while Instant::now() < stable_until && !baseline.is_empty() {
+            std::thread::sleep(SETTLE_POLL);
+            for (unit, restarts_at_first) in &baseline {
+                if unstable.iter().any(|(u, _)| u == unit) {
+                    continue;
+                }
+                match ask(command, unit) {
+                    Ok(now) => {
+                        if !now.running() || now.crash_looping() {
+                            unstable.push((
+                                unit.clone(),
+                                format!(
+                                    "it left `active` during the stable period (now {})",
+                                    now.active
+                                ),
+                            ));
+                        } else if let (Some(then), Some(now)) = (restarts_at_first, now.restarts) {
+                            if now > *then {
+                                unstable.push((
+                                    unit.clone(),
+                                    format!(
+                                        "it restarted {} time(s) during the stable period",
+                                        now - then
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        unstable.push((unit.clone(), format!("its state could not be read: {}", e)))
+                    }
+                }
+            }
+            if unstable.len() == baseline.len() {
+                break 'watch;
+            }
+        }
+    }
+
+    for (unit, want, state) in &states {
+        match state {
+            Err(e) => verdict
+                .unavailable
+                .push(format!("the state of {} could not be read: {}", unit, e)),
+            Ok(state) => {
+                if *want == ExpectedState::Active && state.crash_looping() {
+                    verdict.fatal.push(format!(
+                        "{} must be active and is restarting after a failure (auto-restart): it is crash-looping",
+                        unit
+                    ));
+                } else {
+                    judge_state(verdict, unit, &state.active, *want);
+                }
+            }
+        }
+        if let Some((_, why)) = unstable.iter().find(|(u, _)| u == unit) {
+            verdict.fatal.push(format!(
+                "{} must stay active and {}: it is crash-looping",
+                unit, why
+            ));
+        }
+    }
 }
 
 fn judge_state(verdict: &mut Verdict, unit: &str, state: &str, want: ExpectedState) {

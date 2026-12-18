@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- contract: a crash-looping unit does not pass by flickering `active`. The state command may print `systemctl show` form (`ActiveState=`, `SubState=`, `NRestarts=`); a must-run unit in `auto-restart` fails at once (no settle wait for a failure in progress), and with `contract.stableSeconds` every must-run unit must STAY active, unrestarted, for that period before the contract passes. A bare state word keeps working (state only).
 - contract: when the failed units could not be listed BEFORE the activation, the gate is `unavailable` (no verdict, no rollback), not a pass on notes alone: a unit the switch broke cannot be told from one that was already failing.
 - receiver: a declared point of no return applies only to a transition that CHANGES the state epoch. `transition.noReturnFrom` is host configuration, so every later closure of the host carries it; a switch to a closure of the same epoch as the one running changes no state format and keeps the ordinary rollback and pin.
 - receiver: a lost or restored floor is loud. Every run reconciles the floor file with two independent witnesses (the state epoch of the running closure; the epoch of an unfinished transition past its point of no return). If either is higher than the file says, the file is raised and the run FAILS with stage `floor`, so the loss is seen; the floor is never lowered by a run.

@@ -2529,3 +2529,141 @@ fn a_contract_that_cannot_snapshot_the_failed_units_does_not_pass_on_notes_alone
         "and not a reason to roll back either"
     );
 }
+
+// ---- delta review: a crash-looping must-return unit does not pass by flickering `active` ----
+
+/// A state command that answers, call after call, `(ActiveState, SubState, NRestarts)` from
+/// `script` (the last one repeats), in `systemctl show` form.
+fn scripted_state(
+    fixture: &Fixture,
+    env: &crate::pipeline_test::TestEnv,
+    script: &[(&str, &str, u32)],
+    settle: u64,
+    stable: u64,
+) {
+    let counter = fixture.dir.join("scripted-asked");
+    let mut arms = String::new();
+    for (i, (active, sub, restarts)) in script.iter().enumerate() {
+        let pattern = if i + 1 == script.len() {
+            "*".to_string()
+        } else {
+            i.to_string()
+        };
+        arms.push_str(&format!(
+            "{pattern}) printf \"ActiveState={active}\\nSubState={sub}\\nNRestarts={restarts}\\n\";; "
+        ));
+    }
+    let command = sh(&format!(
+        "n=$(cat {c} 2>/dev/null || echo 0); echo $((n+1)) > {c}; case $n in {arms} esac",
+        c = counter.display(),
+    ));
+    let mut shipped: serde_json::Value =
+        serde_json::from_str(env.shipped.borrow()[NEW_PATH].as_ref().unwrap()).unwrap();
+    shipped["contract"]["stateCommand"] = command.into();
+    shipped["contract"]["settleSeconds"] = settle.into();
+    shipped["contract"]["stableSeconds"] = stable.into();
+    env.shipped
+        .borrow_mut()
+        .insert(NEW_PATH.to_string(), Some(shipped.to_string()));
+}
+
+fn crash_loop_world(
+    tag: &str,
+    script: &[(&str, &str, u32)],
+    settle: u64,
+    stable: u64,
+) -> (Outcome, Vec<String>) {
+    let fixture = Fixture::new(tag, None);
+    let units = Units::new(&fixture);
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "mustReturn": ["worker.service"] }),
+    );
+    scripted_state(&fixture, &env, script, settle, stable);
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    (outcome, lines(&rollbacks))
+}
+
+fn failed_gate_detail(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::HealthCheckFailed, "{detail}");
+            detail.clone()
+        }
+        other => panic!("want a failed gate, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_unit_in_auto_restart_is_crash_looping_and_is_not_waited_for() {
+    let started = std::time::Instant::now();
+    let (outcome, rollbacks) = crash_loop_world(
+        "dr-auto-restart",
+        &[("activating", "auto-restart", 3)],
+        30,
+        0,
+    );
+    let detail = failed_gate_detail(&outcome);
+    assert!(
+        detail.contains("worker.service") && detail.contains("restarting"),
+        "{detail}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "no settle wait for a failure in progress"
+    );
+    assert!(!rollbacks.is_empty());
+}
+
+#[test]
+fn a_unit_that_flickers_active_between_restarts_does_not_pass() {
+    // first glance: active; then it falls over again inside the stable period
+    let (outcome, _) = crash_loop_world(
+        "dr-flicker",
+        &[
+            ("active", "running", 0),
+            ("active", "running", 0),
+            ("activating", "auto-restart", 1),
+        ],
+        10,
+        3,
+    );
+    let detail = failed_gate_detail(&outcome);
+    assert!(detail.contains("worker.service"), "{detail}");
+}
+
+#[test]
+fn a_rising_restart_counter_during_the_stable_period_fails_the_gate() {
+    let (outcome, _) = crash_loop_world(
+        "dr-nrestarts",
+        &[
+            ("active", "running", 0),
+            ("active", "running", 0),
+            ("active", "running", 1),
+        ],
+        10,
+        3,
+    );
+    let detail = failed_gate_detail(&outcome);
+    assert!(detail.contains("restarted"), "{detail}");
+}
+
+#[test]
+fn a_unit_that_stays_active_for_the_stable_period_passes() {
+    let started = std::time::Instant::now();
+    let (outcome, rollbacks) = crash_loop_world(
+        "dr-stable",
+        &[("activating", "start", 0), ("active", "running", 0)],
+        10,
+        1,
+    );
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(rollbacks.is_empty());
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(1),
+        "the stable period was waited"
+    );
+}
