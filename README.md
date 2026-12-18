@@ -70,6 +70,21 @@ contract (`failedCommand`), and `deferred` units, which depend on something the 
 a switch that selected the target but reported failed jobs goes on to the contract instead of being rolled back, for targets
 that declare one; without a contract nothing changes.
 
+### The pointer, replay and the receiver's result
+
+`promote --pointer` makes the stable channel a signed pointer: `{ generation, deploymentSetId, predecessorDeploymentSetId, release }`,
+the release being the immutable release envelope itself (both signatures verify). The generation rises with every promotion and
+is never reused, so going back is a new generation that names an older set. The receiver keeps the newest generation it accepted
+in `pointer-<plane>.json` and refuses an older one (replay), another set under the same one (fork) and a publication without a
+pointer afterwards (downgrade). The marker is the receiver's memory: delete the file to reset a plane on purpose.
+
+What became of each generation is written to `result-<plane>.json` (state directory, world-readable): `applied` (the machine runs
+the target, judged), `superseded` (a newer generation was applied, or the older one was refused as a replay), `blocked` (past a
+point of no return, or waiting for a reimage), `failed`; `appliedGeneration` is the one-read answer, since a newer application
+satisfies every older notification. A hold writes nothing: it decides nothing. This is the receipt of ARRIVAL; the publisher's
+read-back of its own origin proves only publication, and the two are kept apart. A remote publisher reads the same fact from the
+activation report (`report.rs`), which carries the deployment-set id.
+
 ### Rollback is conditional
 
 Going back is only safe while the old software can still run against the state the new one touched. A release can say where

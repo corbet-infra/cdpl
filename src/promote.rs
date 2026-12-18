@@ -41,6 +41,11 @@ pub struct PromoteArgs {
     /// activates the predecessor again, whatever fails. Written into the candidate's plane
     /// entry BEFORE signing, like `allowUnits`.
     pub no_return: Vec<NoReturnArg>,
+    /// `--pointer`: put the origin in pointer mode (`release::PointerDocument`): from this
+    /// promotion on the stable channel is a signed pointer carrying a rising generation and the
+    /// predecessor. Sticky (a marker in the origin) and idempotent. Receivers that predate
+    /// pointers refuse such a channel: upgrade them first.
+    pub pointer: bool,
     /// Staged rollout. `None` is exactly the all-or-nothing promotion this command has
     /// always been; nothing below changes for a caller that never sets it.
     pub rings: Option<RingArgs>,
@@ -153,6 +158,9 @@ pub fn promote(args: &PromoteArgs, now_unix: u64) -> Result<PromotionResult, Pro
         .map_err(|e| PromoteError::Parse(args.targets_file.clone(), e.to_string()))?;
     apply_allow_units(&mut candidates, &args.allow_units)?;
     apply_no_return(&mut candidates, &args.no_return)?;
+    if args.pointer {
+        ReleaseStore::new(&args.origin).enable_pointer()?;
+    }
 
     let key_text = fs::read_to_string(&args.signing_key_file)
         .map_err(|e| PromoteError::Read(args.signing_key_file.clone(), e.to_string()))?;
@@ -385,6 +393,7 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
     let mut reports_dir = None;
     let mut allow_units: Vec<(String, String, Vec<String>)> = Vec::new();
     let mut no_return: Vec<NoReturnArg> = Vec::new();
+    let mut pointer = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -413,6 +422,7 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
                 let value = value_of(args, &mut i, flag, inline)?;
                 no_return.push(parse_no_return(&value)?);
             }
+            "--pointer" => pointer = true,
             "--rings" => rings_file = Some(PathBuf::from(value_of(args, &mut i, flag, inline)?)),
             "--ring-deadline" => {
                 let value = value_of(args, &mut i, flag, inline)?;
@@ -514,6 +524,7 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
             .ok_or_else(|| PromoteError::Usage("--result is required".to_string()))?,
         allow_units,
         no_return,
+        pointer,
         rings,
     })
 }
@@ -571,12 +582,16 @@ nixdeploy promote --targets FILE --origin DIR --expected-base ID|none
                   --signing-key-file FILE --request-id ID --result FILE
                   [--published-at TS] [--host HOST...] [--plane PLANE...]
                   [--allow-units HOST/PLANE=GLOB[,GLOB...]]
-                  [--no-return HOST/PLANE=switch|gate[:NEEDS]]
+                  [--no-return HOST/PLANE=switch|gate[:NEEDS]] [--pointer]
                   [--rings FILE --reports DIR [--ring-deadline SECONDS]]
 
 Atomically compose and promote a signed schema-v4 deployment set. The targets file is an
 unsigned candidate host map with per-artifact provenance. Every terminal request writes FILE;
 infrastructure errors write no terminal result and are safe to retry.
+
+--pointer puts the origin in pointer mode: the stable channel becomes a signed pointer that carries a
+rising generation and the predecessor, so receivers refuse a replay of an older channel. Receivers
+must understand pointers before it is used.
 
 --no-return declares, inside the signed release, the point of a plane's transition after which the
 predecessor must never run again (a storage-format change: `switch`); the receiver then recovers

@@ -862,6 +862,7 @@ fn trusted_promote_boundary_writes_a_terminal_result_and_signed_channel() {
             result_file: result_file.clone(),
             allow_units: Vec::new(),
             no_return: Vec::new(),
+            pointer: false,
             rings: None,
         },
         0,
@@ -1032,6 +1033,7 @@ fn promote_writes_allow_units_into_the_named_plane_only_and_refuses_unknown_ones
         result_file: result_file.clone(),
         allow_units: allow,
         no_return: Vec::new(),
+        pointer: false,
         rings: None,
     };
 

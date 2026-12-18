@@ -1280,3 +1280,277 @@ fn the_active_target_is_judged_by_its_contract_on_later_runs_without_starting_an
         "deferred units are started after an activation only"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// S5: pointer generation, replay refusal, the receiver's result
+// ---------------------------------------------------------------------------------------
+
+use nixdeploy::release::{verify_channel, verify_release};
+
+const WHEN_1: &str = "2026-12-18T10:00:00Z";
+const WHEN_2: &str = "2026-12-18T10:05:00Z";
+const WHEN_3: &str = "2026-12-18T10:10:00Z";
+
+fn result_record(config: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(state_dir(config).join("result-nixos.json")).unwrap()).unwrap()
+}
+
+fn result_of(config: &Path, generation: u64) -> String {
+    result_record(config)["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["generation"] == generation)
+        .map(|entry| entry["result"].as_str().unwrap().to_string())
+        .unwrap_or_else(|| "none".to_string())
+}
+
+fn pointer_env(fixture: &Fixture, origin: &Origin) -> crate::pipeline_test::TestEnv {
+    let mut env = v4_env(fixture, origin);
+    env.present.insert(OTHER.to_string());
+    env.present.insert(NEW_PATH.to_string());
+    env
+}
+
+fn public_key(fixture: &Fixture) -> String {
+    fixture.public_key.clone()
+}
+
+#[test]
+fn a_pointer_carries_a_rising_generation_and_the_predecessor_and_recovery_rebuilds_it() {
+    let fixture = Fixture::new("pt-shape", None);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer().unwrap();
+    let a = origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    let b = origin.promote(OTHER, 2, None, a.deployment_set_id.clone(), WHEN_2);
+    // A -> B -> A: the old immutable release file is reused, the generation is a new one.
+    let c = origin.promote(NEW_PATH, 1, None, b.deployment_set_id.clone(), WHEN_3);
+    assert_eq!(c.deployment_set_id, a.deployment_set_id);
+
+    let bytes = fs::read(origin.channel()).unwrap();
+    let (doc, identity) = verify_channel(&bytes, &public_key(&fixture)).expect("verify");
+    let identity = identity.expect("pointer mode: the channel is a pointer");
+    assert_eq!(identity.generation, 3);
+    assert_eq!(
+        identity.deployment_set_id,
+        a.deployment_set_id.clone().unwrap()
+    );
+    assert_eq!(
+        identity.predecessor_deployment_set_id,
+        b.deployment_set_id.clone()
+    );
+    assert_eq!(doc.deployment_set_id, identity.deployment_set_id);
+    // The readers of a bare release read the pointer's release without knowing about pointers.
+    assert_eq!(
+        verify_release(&bytes, &public_key(&fixture))
+            .unwrap()
+            .deployment_set_id,
+        doc.deployment_set_id
+    );
+
+    // Recovery rebuilds exactly the bytes the promotion wrote (signatures are deterministic).
+    fs::remove_file(origin.channel()).unwrap();
+    origin.store.recover(&origin.key).expect("recover");
+    assert_eq!(fs::read(origin.channel()).unwrap(), bytes);
+}
+
+#[test]
+fn without_pointer_mode_the_channel_is_the_plain_release_as_before() {
+    let fixture = Fixture::new("pt-off", None);
+    let origin = Origin::new(&fixture);
+    let a = origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    let bytes = fs::read(origin.channel()).unwrap();
+    let release = fs::read(origin.dir.join("releases").join(format!(
+        "{}.json",
+        a.deployment_set_id.unwrap().trim_start_matches("sha256:")
+    )))
+    .unwrap();
+    assert_eq!(bytes, release);
+    assert!(verify_channel(&bytes, &public_key(&fixture))
+        .unwrap()
+        .1
+        .is_none());
+}
+
+#[test]
+fn a_replay_of_an_older_generation_is_refused_and_a_new_generation_may_go_back() {
+    let fixture = Fixture::new("pt-replay", None);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer().unwrap();
+    let config = fixture.config(Some(10_000), None, false);
+    let log = logging_activation(&fixture, &config, None);
+    let env = pointer_env(&fixture, &origin);
+
+    let a = origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    let gen1_channel = fs::read(origin.channel()).unwrap();
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    let b = origin.promote(OTHER, 2, None, a.deployment_set_id.clone(), WHEN_2);
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    assert_eq!(fixture.current_path(), OTHER);
+    assert_eq!(result_record(&config)["appliedGeneration"], 2);
+
+    // Yesterday's signed channel served again (a stale mirror, a replaying attacker).
+    fs::write(origin.channel(), &gen1_channel).unwrap();
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::Manifest);
+            assert!(detail.contains("replay refused"), "{detail}");
+        }
+        other => panic!("want a replay refusal, got {other:?}"),
+    }
+    assert_eq!(fixture.current_path(), OTHER, "nothing moved");
+    assert_eq!(lines(&log).len(), 2, "no activation for the replay");
+    assert_eq!(result_of(&config, 1), "superseded");
+    assert_eq!(
+        result_record(&config)["appliedGeneration"],
+        2,
+        "the replay did not unapply 2"
+    );
+
+    // The publisher's way back is a NEW generation naming the older set.
+    origin.promote(NEW_PATH, 1, None, b.deployment_set_id, WHEN_3);
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert_eq!(fixture.current_path(), NEW_PATH);
+    assert_eq!(result_of(&config, 3), "applied");
+    assert_eq!(result_record(&config)["appliedGeneration"], 3);
+}
+
+#[test]
+fn two_sets_under_one_generation_and_a_bare_release_after_a_pointer_are_refused() {
+    let fixture = Fixture::new("pt-fork", None);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer().unwrap();
+    let config = fixture.config(Some(10_000), None, false);
+    let env = pointer_env(&fixture, &origin);
+    origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+
+    // This plane remembers having accepted generation 1 as a different set.
+    fs::write(
+        state_dir(&config).join("pointer-nixos.json"),
+        serde_json::json!({
+            "version": 1, "plane": "nixos", "generation": 1,
+            "deploymentSetId": format!("sha256:{}", "0".repeat(64)), "acceptedAt": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    match nixdeploy::receive::run_with(&config, &env) {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(stage, Stage::Manifest);
+            assert!(detail.contains("under the same generation"), "{detail}");
+        }
+        other => panic!("want a fork refusal, got {other:?}"),
+    }
+    assert_eq!(fixture.current_path(), OLD_PATH);
+
+    // And a channel that is no longer a pointer, on a plane that accepted one.
+    fs::write(
+        state_dir(&config).join("pointer-nixos.json"),
+        serde_json::json!({
+            "version": 1, "plane": "nixos", "generation": 1,
+            "deploymentSetId": "sha256:x", "acceptedAt": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::remove_file(origin.dir.join("pointer-mode")).unwrap();
+    origin.store.recover(&origin.key).unwrap();
+    match nixdeploy::receive::run_with(&config, &env) {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(stage, Stage::Manifest);
+            assert!(detail.contains("downgrade"), "{detail}");
+        }
+        other => panic!("want a downgrade refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_receiver_reports_blocked_against_the_pointer_and_a_newer_generation_supersedes_it() {
+    let fixture = Fixture::new("pt-blocked", None);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer().unwrap();
+    let (config, log, rollbacks) = failing_switch_config(&fixture, 4);
+    let env = pointer_env(&fixture, &origin);
+    let a = origin.promote(NEW_PATH, 1, Some(storage_change()), None, WHEN_1);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Failed {
+                stage: Stage::Blocked,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(result_of(&config, 1), "blocked");
+    assert_eq!(journal(&config).unwrap().pointer_generation, Some(1));
+
+    // The repair: a newer generation naming a different target. The blocked transition does not
+    // hold it back, nothing is rolled back, and the repair is taken from where the machine is.
+    patch_config(&config, |doc| {
+        doc["activation"]["activate"] = sh(&format!(
+            "printf %s $0 > {state}; echo $0 >> {log}",
+            state = fixture.state.display(),
+            log = log.display()
+        ))
+        .into();
+    });
+    origin.promote(OTHER, 2, None, a.deployment_set_id, WHEN_2);
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert_eq!(fixture.current_path(), OTHER);
+    assert!(lines(&rollbacks).is_empty());
+    assert_eq!(result_of(&config, 2), "applied");
+    assert_eq!(
+        result_of(&config, 1),
+        "superseded",
+        "the older, blocked account is satisfied by the newer application"
+    );
+    let end = journal(&config).unwrap();
+    assert_eq!((end.target.as_str(), end.phase), (OTHER, Phase::Completed));
+}
+
+#[test]
+fn a_failed_run_is_reported_failed_and_a_hold_is_not_reported_at_all() {
+    let fixture = Fixture::new("pt-failed", None);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer().unwrap();
+    let (config, _log, _rollbacks) = failing_switch_config(&fixture, 4);
+    let env = pointer_env(&fixture, &origin);
+    origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Failed { .. }
+    ));
+    assert_eq!(result_of(&config, 1), "failed");
+    assert!(result_record(&config).get("appliedGeneration").is_none());
+
+    // A hold (the operator's own guard says "not now") decides nothing.
+    let fixture = Fixture::new("pt-held", None);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer().unwrap();
+    let config = fixture.config(Some(10_000), None, false);
+    patch_config(&config, |doc| {
+        doc["holdWhile"] = sh("exit 1").into();
+    });
+    let env = pointer_env(&fixture, &origin);
+    origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Held { .. }
+    ));
+    assert!(!state_dir(&config).join("result-nixos.json").exists());
+}

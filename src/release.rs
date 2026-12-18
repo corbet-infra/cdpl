@@ -380,10 +380,145 @@ pub fn sign_release(
     }
 }
 
-pub fn verify_release(bytes: &[u8], public_key: &str) -> Result<ReleaseDocument, String> {
+/// The version marker of a pointer payload. A payload that carries `pointerVersion` is a pointer;
+/// one that does not is a plain release document.
+pub const POINTER_VERSION: u32 = 1;
+
+/// The signed pointer: what the stable channel says when the origin is in pointer mode. It binds
+/// a release to a rising `generation` and to the release it replaced, and carries the immutable
+/// release envelope itself (byte for byte what `releases/<id>.json` holds), so one atomic read
+/// gives a receiver both and the signature over each still verifies on its own.
+///
+/// Why this is not a field of the release: a release file is content-addressed and immutable, so
+/// promoting a set that was promoted before (A -> B -> A) reuses the old file with its old
+/// parent. A generation belongs to the PROMOTION, which is a new event every time; it lives in the
+/// signed journal record, and this document is that record's face on the channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PointerDocument {
+    pub pointer_version: u32,
+    /// Rises by one with every promotion of this origin; never reused.
+    pub generation: u64,
+    pub deployment_set_id: String,
+    /// The deployment set this promotion replaced (`None` for the first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_deployment_set_id: Option<String>,
+    pub published_at: String,
+    pub release: SignedEnvelope,
+}
+
+impl PointerDocument {
+    fn check(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.pointer_version != POINTER_VERSION {
+            problems.push(format!(
+                "pointer version {} is not {}",
+                self.pointer_version, POINTER_VERSION
+            ));
+        }
+        if self.generation == 0 {
+            problems.push("pointer generation must be at least 1".to_string());
+        }
+        if !looks_like_id(&self.deployment_set_id) {
+            problems.push(format!(
+                "pointer deploymentSetId {:?} is not a sha256 deployment-set ID",
+                self.deployment_set_id
+            ));
+        }
+        if let Some(previous) = &self.predecessor_deployment_set_id {
+            if !looks_like_id(previous) {
+                problems.push(format!(
+                    "pointer predecessorDeploymentSetId {:?} is not a sha256 deployment-set ID",
+                    previous
+                ));
+            }
+        }
+        if !looks_like_timestamp(&self.published_at) {
+            problems.push(format!(
+                "pointer publishedAt {:?} is not an ISO-8601 UTC timestamp",
+                self.published_at
+            ));
+        }
+        problems
+    }
+}
+
+/// What a receiver learns from a pointer besides the release it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointerIdentity {
+    pub generation: u64,
+    pub deployment_set_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_deployment_set_id: Option<String>,
+}
+
+/// Verifies the stable channel's bytes with a public key: either a plain signed release (the
+/// pre-pointer form, no identity) or a signed pointer wrapping one. A pointer is accepted only
+/// when BOTH signatures verify and the pointer and the release it carries name the same set.
+pub fn verify_channel(
+    bytes: &[u8],
+    public_key: &str,
+) -> Result<(ReleaseDocument, Option<PointerIdentity>), String> {
     let envelope = SignedEnvelope::parse(bytes)?;
-    let doc: ReleaseDocument = envelope.open(public_key)?;
-    verify_release_document(doc)
+    let payload: serde_json::Value = envelope.open(public_key)?;
+    if payload.get("pointerVersion").is_none() {
+        let doc: ReleaseDocument = serde_json::from_value(payload)
+            .map_err(|e| format!("parsing verified payload: {}", e))?;
+        return Ok((verify_release_document(doc)?, None));
+    }
+    let pointer: PointerDocument =
+        serde_json::from_value(payload).map_err(|e| format!("parsing verified pointer: {}", e))?;
+    let doc = open_pointer(&pointer, |inner| inner.open(public_key))?;
+    Ok((doc, Some(pointer_identity(&pointer))))
+}
+
+fn verify_channel_with_key(
+    bytes: &[u8],
+    key: &SigningKey,
+) -> Result<(ReleaseDocument, Option<PointerIdentity>), String> {
+    let envelope = SignedEnvelope::parse(bytes)?;
+    let payload: serde_json::Value = envelope.open_with_signing_key(key)?;
+    if payload.get("pointerVersion").is_none() {
+        let doc: ReleaseDocument = serde_json::from_value(payload)
+            .map_err(|e| format!("parsing verified payload: {}", e))?;
+        return Ok((verify_release_document(doc)?, None));
+    }
+    let pointer: PointerDocument =
+        serde_json::from_value(payload).map_err(|e| format!("parsing verified pointer: {}", e))?;
+    let doc = open_pointer(&pointer, |inner| inner.open_with_signing_key(key))?;
+    Ok((doc, Some(pointer_identity(&pointer))))
+}
+
+fn pointer_identity(pointer: &PointerDocument) -> PointerIdentity {
+    PointerIdentity {
+        generation: pointer.generation,
+        deployment_set_id: pointer.deployment_set_id.clone(),
+        predecessor_deployment_set_id: pointer.predecessor_deployment_set_id.clone(),
+    }
+}
+
+fn open_pointer(
+    pointer: &PointerDocument,
+    open: impl Fn(&SignedEnvelope) -> Result<ReleaseDocument, String>,
+) -> Result<ReleaseDocument, String> {
+    let problems = pointer.check();
+    if !problems.is_empty() {
+        return Err(format!("invalid pointer: {}", problems.join("; ")));
+    }
+    let doc = verify_release_document(open(&pointer.release)?)?;
+    if doc.deployment_set_id != pointer.deployment_set_id {
+        return Err(format!(
+            "the pointer names deployment set {} but the release it carries is {}",
+            pointer.deployment_set_id, doc.deployment_set_id
+        ));
+    }
+    Ok(doc)
+}
+
+/// Verifies a signed release, or a stable channel in pointer form (the release it carries).
+pub fn verify_release(bytes: &[u8], public_key: &str) -> Result<ReleaseDocument, String> {
+    verify_channel(bytes, public_key).map(|(doc, _)| doc)
 }
 
 fn verify_release_with_key(bytes: &[u8], key: &SigningKey) -> Result<ReleaseDocument, String> {
@@ -655,7 +790,8 @@ impl ReleaseStore {
         write_immutable(&record_path, &record_bytes, 0o644)?;
 
         let channel = self.channel_path();
-        write_atomic(&channel, &release_bytes, 0o644)
+        let channel_bytes = self.channel_bytes(&record, &release_bytes, key_name, key)?;
+        write_atomic(&channel, &channel_bytes, 0o644)
             .map_err(|e| PromotionError::Io(channel.clone(), e))?;
         sync_dir(channel.parent().expect("channel has parent"))?;
 
@@ -716,13 +852,15 @@ impl ReleaseStore {
         // release bytes, and `latest_record_with_key` enforces the contiguous chain of
         // previous IDs.
         let channel = self.channel_path();
+        let key_name = signing_key_name(&release_bytes);
+        let expected = self.channel_bytes(&record, &release_bytes, &key_name, key)?;
         let needs_repair = match fs::read(&channel) {
-            Ok(current) => current != release_bytes,
+            Ok(current) => current != expected,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => return Err(PromotionError::Io(channel.clone(), error.to_string())),
         };
         if needs_repair {
-            write_atomic(&channel, &release_bytes, 0o644)
+            write_atomic(&channel, &expected, 0o644)
                 .map_err(|e| PromotionError::Io(channel.clone(), e))?;
             sync_dir(channel.parent().expect("channel has parent"))?;
         }
@@ -745,7 +883,7 @@ impl ReleaseStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(PromotionError::Io(path.clone(), error.to_string())),
         };
-        let doc = verify_release_with_key(&bytes, key)
+        let (doc, _) = verify_channel_with_key(&bytes, key)
             .map_err(|e| PromotionError::Trust(path.clone(), e))?;
         Ok(Some((bytes, doc)))
     }
@@ -875,6 +1013,55 @@ impl ReleaseStore {
 
     fn channel_path(&self) -> PathBuf {
         self.root.join("channels/stable.json")
+    }
+
+    /// The marker that puts this origin in pointer mode.
+    fn pointer_marker(&self) -> PathBuf {
+        self.root.join("pointer-mode")
+    }
+
+    /// Whether the stable channel is a signed pointer with a rising generation (see
+    /// [`PointerDocument`]) instead of the bare release. A property of the ORIGIN, not of one
+    /// call, so every writer of the channel (promotion, staged rollout, recovery) agrees.
+    pub fn pointer_enabled(&self) -> bool {
+        self.pointer_marker().exists()
+    }
+
+    /// Puts the origin in pointer mode from the next promotion on (and from the next recovery:
+    /// the channel is rewritten as a pointer when the marker says so). Receivers must be able to
+    /// read pointers first: a receiver that predates them refuses the channel. Idempotent.
+    pub fn enable_pointer(&self) -> Result<(), PromotionError> {
+        self.prepare()?;
+        let marker = self.pointer_marker();
+        write_atomic(&marker, b"pointer\n", 0o644)
+            .map_err(|e| PromotionError::Io(marker.clone(), e))?;
+        sync_dir(self.root.as_path())
+    }
+
+    /// The bytes the stable channel holds for the promotion `record`: the immutable release
+    /// itself, or its pointer. Deterministic (Ed25519 signatures are), so recovery rebuilds the
+    /// exact bytes a promotion wrote.
+    fn channel_bytes(
+        &self,
+        record: &PromotionRecord,
+        release_bytes: &[u8],
+        key_name: &str,
+        key: &SigningKey,
+    ) -> Result<Vec<u8>, PromotionError> {
+        if !self.pointer_enabled() {
+            return Ok(release_bytes.to_vec());
+        }
+        let release = SignedEnvelope::parse(release_bytes)
+            .map_err(|e| PromotionError::Trust(self.release_path(&record.deployment_set_id), e))?;
+        let pointer = PointerDocument {
+            pointer_version: POINTER_VERSION,
+            generation: record.generation,
+            deployment_set_id: record.deployment_set_id.clone(),
+            predecessor_deployment_set_id: record.previous_deployment_set_id.clone(),
+            published_at: record.promoted_at.clone(),
+            release,
+        };
+        Ok(SignedEnvelope::seal(&pointer, key_name, key).canonical_bytes())
     }
 
     /// Generation of the newest promotion record, if there is one.
@@ -1291,6 +1478,19 @@ pub(crate) fn read(path: &Path) -> Result<Vec<u8>, PromotionError> {
 
 pub fn digest_id(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+/// The key name a signed envelope carries (`<name>:<base64>`): recovery signs with the name the
+/// promotion used, so the rebuilt channel bytes are the ones the promotion wrote.
+fn signing_key_name(envelope_bytes: &[u8]) -> String {
+    SignedEnvelope::parse(envelope_bytes)
+        .ok()
+        .and_then(|e| {
+            e.signature
+                .split_once(':')
+                .map(|(name, _)| name.to_string())
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn looks_like_id(value: &str) -> bool {

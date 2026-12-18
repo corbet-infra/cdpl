@@ -182,6 +182,7 @@ impl Fleet {
             result_file: self.result_path(id),
             allow_units: Vec::new(),
             no_return: Vec::new(),
+            pointer: false,
             rings,
         }
     }

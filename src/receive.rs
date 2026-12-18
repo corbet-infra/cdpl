@@ -700,6 +700,11 @@ struct Measured {
     deployment_set_id: Option<String>,
     target: Option<String>,
     closure_digest: Option<String>,
+    /// The identity of the signed pointer the target was read through, when the origin
+    /// publishes pointers (`release::PointerDocument`): what `result-<plane>.json` is filed under.
+    pointer: Option<crate::release::PointerIdentity>,
+    /// The pointer was refused as a replay: an older generation than the newest accepted.
+    replayed: bool,
 }
 
 /// A run against the real world.
@@ -777,6 +782,7 @@ pub fn run_with(config_path: &Path, env: &dyn Env) -> Outcome {
             ),
         }
     }
+    record_pointer_result(&cfg, env, &measured, &outcome);
     report(&cfg, env, &outcome, &measured);
     outcome
 }
@@ -828,6 +834,295 @@ fn send_report(cfg: &ReceiverConfig, env: &dyn Env, outcome: &Outcome, measured:
     if let Err(error) = report::send(&cfg.report, &report) {
         eprintln!(
             "nixdeploy: report {} -- reporting only; the run's outcome is unchanged",
+            error
+        );
+    }
+}
+
+const POINTER_MARK_VERSION: u32 = 1;
+const POINTER_RESULT_VERSION: u32 = 1;
+/// How many generations `result-<plane>.json` remembers. Old enough to answer a publisher that
+/// is catching up; short enough that the file stays a few KiB.
+const POINTER_RESULT_HISTORY: usize = 32;
+
+fn pointer_mark_path(cfg: &ReceiverConfig) -> PathBuf {
+    cfg.state_directory
+        .join(format!("pointer-{}.json", cfg.plane.name))
+}
+
+fn pointer_result_path(cfg: &ReceiverConfig) -> PathBuf {
+    cfg.state_directory
+        .join(format!("result-{}.json", cfg.plane.name))
+}
+
+/// The newest pointer generation this plane has accepted: a high-water mark. A publication older
+/// than it is a replay (an attacker or a stale mirror serving yesterday's signed channel) and is
+/// refused; the publisher moves backward only by publishing a NEW generation that names an older
+/// set.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PointerMark {
+    version: u32,
+    plane: String,
+    generation: u64,
+    deployment_set_id: String,
+    accepted_at: u64,
+}
+
+fn load_pointer_mark(cfg: &ReceiverConfig) -> Result<Option<PointerMark>, String> {
+    let path = pointer_mark_path(cfg);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("reading {}: {}", path.display(), e)),
+    };
+    let mark: PointerMark =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parsing {}: {}", path.display(), e))?;
+    if mark.version != POINTER_MARK_VERSION || mark.plane != cfg.plane.name {
+        return Err(format!(
+            "{} is not this plane's pointer state (version {}, plane {:?})",
+            path.display(),
+            mark.version,
+            mark.plane
+        ));
+    }
+    Ok(Some(mark))
+}
+
+fn store_pointer_mark(
+    cfg: &ReceiverConfig,
+    pointer: &crate::release::PointerIdentity,
+    now: u64,
+) -> Result<(), String> {
+    let mark = PointerMark {
+        version: POINTER_MARK_VERSION,
+        plane: cfg.plane.name.clone(),
+        generation: pointer.generation,
+        deployment_set_id: pointer.deployment_set_id.clone(),
+        accepted_at: now,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&mark)
+        .map_err(|e| format!("serializing the pointer state: {}", e))?;
+    bytes.push(b'\n');
+    let path = pointer_mark_path(cfg);
+    fs::create_dir_all(&cfg.state_directory)
+        .map_err(|e| format!("preparing {}: {}", cfg.state_directory.display(), e))?;
+    atomicfile::write_atomic(&path, &bytes, 0o600)
+        .map_err(|e| format!("persisting the pointer state {}: {}", path.display(), e))
+}
+
+/// Decides whether a verified publication may be acted on, by its pointer generation.
+///
+/// * a pointer newer than the newest accepted is accepted and becomes the new mark (written
+///   BEFORE anything else happens: a receiver that cannot remember what it accepted cannot
+///   refuse a replay, so it does not accept);
+/// * the same generation must name the same set (two sets under one generation is a fork);
+/// * an older generation is a replay and is refused;
+/// * a publication without a pointer, on a plane that has accepted one, is refused as a downgrade
+///   to the pre-pointer channel (delete the pointer state file to reset a plane on purpose).
+fn admit_pointer(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    target: &manifest::Target,
+    measured: &mut Measured,
+) -> Result<(), Outcome> {
+    measured.pointer = target.pointer.clone();
+    let mark = load_pointer_mark(cfg).map_err(|detail| Outcome::Failed {
+        stage: Stage::State,
+        detail,
+    })?;
+    let refuse = |detail: String| Outcome::Failed {
+        stage: Stage::Manifest,
+        detail,
+    };
+    match (&target.pointer, mark) {
+        (None, None) => Ok(()),
+        (None, Some(mark)) => {
+            measured.replayed = true;
+            Err(refuse(format!(
+                "this plane has accepted pointer generation {} ({}) and the publication it read \
+                 carries no pointer: refused as a downgrade to the pre-pointer channel",
+                mark.generation, mark.deployment_set_id
+            )))
+        }
+        (Some(pointer), None) => {
+            store_pointer_mark(cfg, pointer, env.now_unix()).map_err(|detail| Outcome::Failed {
+                stage: Stage::State,
+                detail,
+            })
+        }
+        (Some(pointer), Some(mark)) => {
+            if pointer.generation < mark.generation {
+                measured.replayed = true;
+                Err(refuse(format!(
+                    "pointer generation {} ({}) is older than the newest this plane accepted \
+                     ({}, {}): replay refused",
+                    pointer.generation,
+                    pointer.deployment_set_id,
+                    mark.generation,
+                    mark.deployment_set_id
+                )))
+            } else if pointer.generation == mark.generation {
+                if pointer.deployment_set_id == mark.deployment_set_id {
+                    Ok(())
+                } else {
+                    Err(refuse(format!(
+                        "pointer generation {} names {} but this plane accepted {} under the \
+                         same generation: refused",
+                        pointer.generation, pointer.deployment_set_id, mark.deployment_set_id
+                    )))
+                }
+            } else {
+                store_pointer_mark(cfg, pointer, env.now_unix()).map_err(|detail| Outcome::Failed {
+                    stage: Stage::State,
+                    detail,
+                })
+            }
+        }
+    }
+}
+
+/// What the receiver reports about a pointer, against the pointer's own identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PointerResult {
+    /// The machine runs the pointer's target, judged healthy.
+    Applied,
+    /// Something newer took its place (a higher generation was applied), or it was refused as a
+    /// replay of an older one.
+    Superseded,
+    /// It cannot be applied without something else happening: past a point of no return, or
+    /// over the size ceiling and waiting for a reimage.
+    Blocked,
+    /// It was attempted (or could not be read, fetched or judged) and did not end well.
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PointerResultEntry {
+    generation: u64,
+    deployment_set_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    predecessor_deployment_set_id: Option<String>,
+    result: PointerResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    at: u64,
+}
+
+/// `result-<plane>.json`: the receiver's own account of what became of each pointer generation
+/// it was shown, newest last. It is the CONVERGENCE record the publisher reads; the publisher's
+/// read-back of its origin proves publication, this proves arrival. `appliedGeneration` answers
+/// the common question in one read: a generation at or below it is satisfied, whether this
+/// receiver applied it itself or a newer one made it moot.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PointerResultRecord {
+    version: u32,
+    plane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_generation: Option<u64>,
+    results: Vec<PointerResultEntry>,
+}
+
+fn pointer_result_of(outcome: &Outcome, replayed: bool) -> Option<(PointerResult, Option<String>)> {
+    if replayed {
+        return Some((
+            PointerResult::Superseded,
+            match outcome {
+                Outcome::Failed { detail, .. } => Some(detail.clone()),
+                _ => None,
+            },
+        ));
+    }
+    match outcome {
+        Outcome::Converged { .. } | Outcome::AlreadyCurrent { .. } => {
+            Some((PointerResult::Applied, None))
+        }
+        Outcome::Refused { reason, .. } => Some((
+            PointerResult::Blocked,
+            Some(format!("refused: {:?}; waiting for a reimage", reason)),
+        )),
+        Outcome::Reimaged { .. } => Some((
+            PointerResult::Blocked,
+            Some("a reimage was requested from the provider".to_string()),
+        )),
+        // A hold is a decline to act now and is retried: nothing is decided yet.
+        Outcome::Held { .. } => None,
+        Outcome::Failed {
+            stage: Stage::Blocked,
+            detail,
+        } => Some((PointerResult::Blocked, Some(detail.clone()))),
+        Outcome::Failed { detail, .. } => Some((PointerResult::Failed, Some(detail.clone()))),
+    }
+}
+
+/// Records the run's result against the pointer it concerned. Reporting only, like metrics: a
+/// machine that converged and could not write this file has still converged (a publisher then
+/// sees no receipt and retries its notification, which is the safe direction).
+fn record_pointer_result(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    measured: &Measured,
+    outcome: &Outcome,
+) {
+    let Some(pointer) = measured.pointer.as_ref() else {
+        return;
+    };
+    let Some((result, detail)) = pointer_result_of(outcome, measured.replayed) else {
+        return;
+    };
+    let path = pointer_result_path(cfg);
+    let mut record = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PointerResultRecord>(&bytes).ok())
+        .filter(|r| r.version == POINTER_RESULT_VERSION && r.plane == cfg.plane.name)
+        .unwrap_or(PointerResultRecord {
+            version: POINTER_RESULT_VERSION,
+            plane: cfg.plane.name.clone(),
+            applied_generation: None,
+            results: Vec::new(),
+        });
+    let now = env.now_unix();
+    record
+        .results
+        .retain(|entry| entry.generation != pointer.generation);
+    if result == PointerResult::Applied {
+        record.applied_generation = Some(
+            record
+                .applied_generation
+                .map_or(pointer.generation, |g| g.max(pointer.generation)),
+        );
+        // A newer application makes every older, unfinished account moot.
+        for entry in &mut record.results {
+            if entry.generation < pointer.generation && entry.result != PointerResult::Applied {
+                entry.result = PointerResult::Superseded;
+                entry.detail = Some(format!(
+                    "superseded by the applied generation {}",
+                    pointer.generation
+                ));
+                entry.at = now;
+            }
+        }
+    }
+    record.results.push(PointerResultEntry {
+        generation: pointer.generation,
+        deployment_set_id: pointer.deployment_set_id.clone(),
+        predecessor_deployment_set_id: pointer.predecessor_deployment_set_id.clone(),
+        result,
+        detail,
+        at: now,
+    });
+    record.results.sort_by_key(|entry| entry.generation);
+    let excess = record.results.len().saturating_sub(POINTER_RESULT_HISTORY);
+    record.results.drain(..excess);
+    let mut bytes = serde_json::to_vec_pretty(&record).expect("a result record serializes");
+    bytes.push(b'\n');
+    if let Err(error) = atomicfile::write_atomic(&path, &bytes, 0o644) {
+        eprintln!(
+            "nixdeploy: receive: could not record the pointer result in {}: {}",
+            path.display(),
             error
         );
     }
@@ -1783,6 +2078,8 @@ fn observe_publication(
         detail: error.to_string(),
     })?;
 
+    admit_pointer(cfg, env, &target, measured)?;
+
     let entry_digest = plane_entry_digest(&target);
     let previous = load_converged(cfg);
     let reusable = match (&previous, config_digest) {
@@ -2043,6 +2340,16 @@ fn resume_transition(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Outcome>
         return complete_pending_switch(cfg, env);
     };
 
+    if tx.phase == Phase::Blocked && superseded_by_newer_pointer(cfg, env, &tx) {
+        close_transition(cfg, env, &mut tx, Phase::Superseded);
+        eprintln!(
+            "nixdeploy: receive: the blocked transition to {:?} is superseded by a newer \
+             publication; the machine is left as it is and the newer target is taken from here",
+            tx.target
+        );
+        return Ok(());
+    }
+
     let current = activate::current_path(&cfg.activation).map_err(|e| Outcome::Failed {
         stage: Stage::Activate,
         detail: format!(
@@ -2110,6 +2417,37 @@ fn resume_transition(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Outcome>
         }
     }
     finish_transition(cfg, env, &mut tx, &shipped)
+}
+
+/// Whether a verified publication with a higher pointer generation than the blocked transition's
+/// exists: a repair published AFTER the transition was decided. A blocked transition that may not
+/// go backward can only be continued forward or replaced by a newer decision; without this the
+/// very publication that repairs it would wait behind it forever. The newer pointer must also not
+/// be a replay (not older than the newest generation this plane accepted).
+fn superseded_by_newer_pointer(cfg: &ReceiverConfig, env: &dyn Env, tx: &Journal) -> bool {
+    let Some(blocked_generation) = tx.pointer_generation else {
+        return false;
+    };
+    let Ok(hostname) = own_hostname(cfg, env) else {
+        return false;
+    };
+    let Ok((target, _)) = manifest::fetch_and_verify_any(
+        env.fetcher(),
+        &cfg.manifest.effective_sources(),
+        &cfg.manifest.public_key,
+        &hostname,
+        &cfg.plane.name,
+    ) else {
+        return false;
+    };
+    let Some(pointer) = target.pointer else {
+        return false;
+    };
+    let accepted = load_pointer_mark(cfg)
+        .ok()
+        .flatten()
+        .map_or(0, |mark| mark.generation);
+    pointer.generation > blocked_generation && pointer.generation >= accepted
 }
 
 /// Judges the machine after a switch and closes the transition: gate passed -> `completed`;
@@ -2620,6 +2958,7 @@ fn converge_following(
         tx.must_return = contract.must_return.clone();
         tx.contract = true;
     }
+    tx.pointer_generation = target.pointer.as_ref().map(|p| p.generation);
     if let Some(declaration) = &target.transition {
         tx.no_return_from = Some(declaration.no_return_from);
         tx.needs = declaration.needs.clone();

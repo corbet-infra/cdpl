@@ -47,6 +47,9 @@ pub enum Phase {
     Verifying,
     /// The target is active and judged healthy. Terminal.
     Completed,
+    /// A newer publication (a higher pointer generation) took the place of a blocked transition,
+    /// which was left as it was. Terminal.
+    Superseded,
     /// The target was rejected and the predecessor restored (or the transition never began).
     /// Terminal.
     RolledBack,
@@ -57,7 +60,10 @@ pub enum Phase {
 
 impl Phase {
     pub fn is_unfinished(self) -> bool {
-        !matches!(self, Phase::Completed | Phase::RolledBack)
+        !matches!(
+            self,
+            Phase::Completed | Phase::RolledBack | Phase::Superseded
+        )
     }
 }
 
@@ -74,6 +80,10 @@ pub struct Journal {
     pub predecessor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_set_id: Option<String>,
+    /// The generation of the signed pointer that named the target, when the origin publishes
+    /// them: a newer generation may supersede a blocked transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_generation: Option<u64>,
     pub phase: Phase,
     /// Mounts the target's contract expects once the transition is over.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -142,6 +152,7 @@ impl Journal {
             target: target.to_string(),
             predecessor: predecessor.to_string(),
             deployment_set_id,
+            pointer_generation: None,
             phase: Phase::Intent,
             expected_mounts: Vec::new(),
             must_return: Vec::new(),

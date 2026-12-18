@@ -250,6 +250,10 @@ pub struct Target {
     /// The signed transition declaration of the selected artifact (`release::TransitionDeclaration`):
     /// where the predecessor may no longer run. Always absent for a v3 manifest.
     pub transition: Option<crate::release::TransitionDeclaration>,
+    /// The identity of the signed pointer this target was read through (generation and
+    /// predecessor), when the origin publishes pointers; `None` for a bare release or a v3
+    /// manifest.
+    pub pointer: Option<crate::release::PointerIdentity>,
 }
 
 #[derive(Debug)]
@@ -527,6 +531,7 @@ pub(crate) fn verify_and_select(
         artifact: None,
         allow_units: Vec::new(),
         transition: None,
+        pointer: None,
         source_revision: Some(doc.revision.clone()),
     })
 }
@@ -539,7 +544,8 @@ fn verify_release_and_select(
 ) -> Result<Target, ManifestError> {
     use crate::release::{ReleaseBootArtifact, ReleaseBootSpec};
 
-    let doc = crate::release::verify_release(body, public_key).map_err(ManifestError::Release)?;
+    let (doc, pointer) =
+        crate::release::verify_channel(body, public_key).map_err(ManifestError::Release)?;
     let host = doc
         .deployment_set
         .hosts
@@ -578,6 +584,7 @@ fn verify_release_and_select(
         artifact: Some(entry.artifact.clone()),
         allow_units: entry.allow_units.clone(),
         transition: entry.transition.clone(),
+        pointer,
     })
 }
 
