@@ -254,6 +254,21 @@ pub struct Target {
     /// predecessor), when the origin publishes pointers; `None` for a bare release or a v3
     /// manifest.
     pub pointer: Option<crate::release::PointerIdentity>,
+    /// When the publication says it was made: `publishedAt` of a v4 release, `builtAt` of a v3
+    /// manifest (ISO-8601 UTC, so the text orders like the time). Ranks sources against each other.
+    pub published_at: Option<String>,
+}
+
+impl Target {
+    /// How new a publication is, for choosing between sources that all verify: the pointer
+    /// generation first (a pointer-less publication ranks below every pointer), then the time it
+    /// was made.
+    fn rank(&self) -> (u64, &str) {
+        (
+            self.pointer.as_ref().map_or(0, |p| p.generation),
+            self.published_at.as_deref().unwrap_or(""),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -418,12 +433,15 @@ pub fn fetch_and_verify(
     verify_body(fetcher, url, &body, public_key, hostname, plane)
 }
 
-/// [`fetch_and_verify`] over a LIST of sources, tried in order: the first source whose fetch AND
-/// signature verification both succeed decides, and its position in the list says which one it
-/// was. A source that is reachable but serves bytes that do not verify (a stale mirror, a wrong
-/// key, a torn file) is skipped like an unreachable one: verification is what makes a source
-/// trustworthy, never its position. With one source the error is that source's own, unchanged;
-/// with several, every failure is listed so the operator sees why the preferred one lost.
+/// [`fetch_and_verify`] over a LIST of sources: EVERY source is read and verified, and the NEWEST
+/// verifying publication decides (highest pointer generation, then latest `publishedAt`); on a tie
+/// the earlier source in the list wins. The position in the list is a tie-break and a statement
+/// of preference for reading, never of authority: a stale mirror, an old copy of the origin
+/// directory or a file somebody wrote earlier all verify, and a receiver that took the first
+/// source that verified would be downgraded to whatever that source last held. A source that
+/// cannot be read or does not verify is skipped; when none does, with one source its own error
+/// comes back unchanged and with several every failure is listed. The index returned is that of
+/// the source that decided.
 pub fn fetch_and_verify_any(
     fetcher: &dyn Fetcher,
     sources: &[String],
@@ -432,11 +450,23 @@ pub fn fetch_and_verify_any(
     plane: &str,
 ) -> Result<(Target, usize), ManifestError> {
     let mut failures = Vec::new();
+    let mut best: Option<(Target, usize)> = None;
     for (index, source) in sources.iter().enumerate() {
         match fetch_and_verify(fetcher, source, public_key, hostname, plane) {
-            Ok(target) => return Ok((target, index)),
+            Ok(target) => {
+                let newer = match &best {
+                    None => true,
+                    Some((current, _)) => target.rank() > current.rank(),
+                };
+                if newer {
+                    best = Some((target, index));
+                }
+            }
             Err(error) => failures.push((source.clone(), error)),
         }
+    }
+    if let Some(found) = best {
+        return Ok(found);
     }
     match failures.len() {
         0 => Err(ManifestError::Fetch(
@@ -532,6 +562,7 @@ pub(crate) fn verify_and_select(
         allow_units: Vec::new(),
         transition: None,
         pointer: None,
+        published_at: Some(doc.built_at.clone()),
         source_revision: Some(doc.revision.clone()),
     })
 }
@@ -585,6 +616,7 @@ fn verify_release_and_select(
         allow_units: entry.allow_units.clone(),
         transition: entry.transition.clone(),
         pointer,
+        published_at: Some(doc.published_at),
     })
 }
 

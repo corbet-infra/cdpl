@@ -1609,3 +1609,65 @@ fn a_blocked_completion_of_the_active_closure_is_closed_when_somebody_switched_s
     );
     assert_eq!(journal(&config).unwrap().target, NEW_PATH);
 }
+
+// B5: the newest verifying source wins, a stale validly signed one is not trusted for its order
+
+#[test]
+fn a_stale_but_validly_signed_first_source_does_not_downgrade_the_machine() {
+    let fixture = Fixture::new("b5-stale", None);
+    let config = fixture.config(Some(10_000), None, false);
+    let stale = copy_manifest(&fixture, "stale-mirror.json", false); // rev-1: NEW_PATH
+    crate::pipeline_test::republish(&fixture.dir, &fixture.manifest, OTHER); // rev-2: OTHER
+    let fresh = copy_manifest(&fixture, "fresh-origin.json", false);
+    use_sources(
+        &config,
+        &[stale.display().to_string(), fresh.display().to_string()],
+    );
+    let mut env = fixture.env(None);
+    env.fetcher = Box::new(HttpFetcher);
+    env.present.insert(OTHER.to_string());
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert_eq!(
+        outcome,
+        Outcome::Converged {
+            from: OLD_PATH.to_string(),
+            to: OTHER.to_string()
+        },
+        "the newer publication wins whatever the order of the list"
+    );
+}
+
+#[test]
+fn in_pointer_mode_a_stale_first_source_falls_through_instead_of_halting_convergence() {
+    let fixture = Fixture::new("b5-pointer", None);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer().unwrap();
+    let config = fixture.config(Some(10_000), None, false);
+    let a = origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    let gen1 = fixture.dir.join("stale-gen1.json");
+    fs::copy(origin.channel(), &gen1).unwrap();
+    origin.promote(OTHER, 2, None, a.deployment_set_id, WHEN_2);
+    let mut env = pointer_env(&fixture, &origin);
+    // This receiver has accepted generation 2 and runs OTHER.
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    use_sources(
+        &config,
+        &[
+            gen1.display().to_string(),
+            origin.channel().display().to_string(),
+        ],
+    );
+    env.fetcher = Box::new(HttpFetcher);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        matches!(outcome, Outcome::AlreadyCurrent { .. }),
+        "a stale source must not stop the run: {outcome:?}"
+    );
+}

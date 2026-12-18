@@ -163,8 +163,8 @@ pub struct ManifestConfig {
     #[serde(default)]
     pub url: String,
     /// Where the signed publication can be read, in order of preference: an HTTP(S) URL, a
-    /// `file://` URL or an absolute path. The first source whose bytes fetch AND verify wins
-    /// (`manifest::fetch_and_verify_any`). A machine that has to receive its own repair lists a
+    /// `file://` URL or an absolute path. The newest verifying source wins
+    /// (`manifest::fetch_and_verify_any`: the newest verifying one). A machine that has to receive its own repair lists a
     /// local file here beside the network source, so the repair does not depend on a service
     /// the repaired change may have taken down.
     #[serde(default)]
