@@ -1525,10 +1525,30 @@ fn reject_and_rollback(
     failure_stage: Stage,
     failure_detail: String,
 ) -> Outcome {
+    // The predecessor below the floor is never restored (see `guarded_rollback`): the machine is
+    // left going forward and nothing is pinned.
+    if let Err(refusal) = floor_permits(cfg, env, previous) {
+        return Outcome::Failed {
+            stage: Stage::Blocked,
+            detail: format!(
+                "{}; the predecessor {:?} is below this plane's floor, so it was NOT restored \
+                 and nothing is pinned ({})",
+                failure_detail,
+                previous,
+                match refusal {
+                    Outcome::Failed { detail, .. } => detail,
+                    other => format!("{:?}", other),
+                }
+            ),
+        };
+    }
     // Pin before rollback. If rollback itself fails and leaves the target active, the next
     // timer tick must still stop before `AlreadyCurrent` can launder it into success.
     let pin_result = persist_rejected_target(cfg, target, env.now_unix());
-    let rollback = activate::rollback(&cfg.activation, previous);
+    let rollback = match guarded_rollback(cfg, env, previous) {
+        Ok(rollback) => rollback,
+        Err(refusal) => return refusal,
+    };
     rejection_outcome(
         cfg,
         target,
@@ -1730,6 +1750,11 @@ fn close_transition(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal, phase
 /// runs (as this process's child, or under the switch unit when the adapter declares a
 /// supervisor), and the journal says `switched` with the result.
 fn attempt_activation(cfg: &ReceiverConfig, env: &dyn Env, tx: &mut Journal) -> AttemptResult {
+    // The floor is asked for EVERY activation, first: a new target, a resume, the completion of
+    // a cut-short switch. Nothing below it is ever activated.
+    if let Err(refusal) = floor_permits(cfg, env, &tx.target) {
+        return AttemptResult::NotStarted(refusal);
+    }
     // Crossing a `switch` point of no return raises the floor FIRST, durably: from the moment
     // the switch may start, the closure it replaces must never come back.
     if tx.no_return_from == Some(crate::release::NoReturnPoint::Switch) {
@@ -1938,11 +1963,29 @@ fn activate_with_retry(
     // The signed release forbids going backward from here: no pin, no rollback, no retry of
     // the opposite direction. The next run continues this transition forward.
     if tx.past_no_return() {
-        return ActivationRun::Ended(block_transition(cfg, env, tx, first_failure));
+        return ActivationRun::Ended(block_transition(
+            cfg,
+            env,
+            tx,
+            first_failure,
+            "the signed release forbids going back",
+        ));
+    }
+    if floor_permits(cfg, env, previous).is_err() {
+        return ActivationRun::Ended(block_transition(
+            cfg,
+            env,
+            tx,
+            first_failure,
+            "the predecessor is below this plane's floor",
+        ));
     }
 
     let pin_result = persist_rejected_target(cfg, target, env.now_unix());
-    let rollback = activate::rollback(&cfg.activation, previous);
+    let rollback = match guarded_rollback(cfg, env, previous) {
+        Ok(rollback) => rollback,
+        Err(refusal) => return ActivationRun::Ended(refusal),
+    };
     let exact = matches!(
         &rollback,
         Ok(Some(rb)) if rb.raw.succeeded() && rb.observed_path == previous
@@ -2305,6 +2348,43 @@ fn check_floor(cfg: &ReceiverConfig, closure: &str, shipped: &Shipped) -> Result
     Ok(())
 }
 
+/// Whether `closure` may be put on this machine at all, for ANY activation: a new target, a
+/// resume, the completion of a cut-short switch, and a rollback to a predecessor. The ONE
+/// function every activation asks (see `attempt_activation` and `guarded_rollback`; a test counts
+/// the calls to the activator so a new path cannot skip it). With no floor on the plane it costs
+/// one file read; with one, the closure's own epoch is read from its shipped config, and a
+/// closure whose epoch cannot be established is refused (fail closed).
+fn floor_permits(cfg: &ReceiverConfig, env: &dyn Env, closure: &str) -> Result<(), Outcome> {
+    let floor = transition::load_floor(cfg).map_err(|detail| Outcome::Failed {
+        stage: Stage::State,
+        detail,
+    })?;
+    if floor.is_none() {
+        return Ok(());
+    }
+    let shipped = resolve_shipped(cfg, env, closure).map_err(|detail| Outcome::Failed {
+        stage: Stage::Floor,
+        detail: format!(
+            "closure {:?}: its state epoch cannot be established ({}) and this plane has a floor: \
+             refused, nothing was activated",
+            closure, detail
+        ),
+    })?;
+    check_floor(cfg, closure, &shipped)
+}
+
+/// `activate::rollback`, behind the floor: a predecessor below the floor is never activated, not
+/// even to undo a failed switch (it would run the old writer on the new layout, the morning's
+/// first fault again). `Err` carries the refusal; nothing was run.
+fn guarded_rollback(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    previous: &str,
+) -> Result<Result<Option<activate::RollbackAttempt>, activate::AdapterError>, Outcome> {
+    floor_permits(cfg, env, previous)?;
+    Ok(activate::rollback(&cfg.activation, previous))
+}
+
 /// Raises the floor to the transition's own epoch when it crosses its point of no return. Durable
 /// before the caller goes on: a crash right after must still find the floor.
 fn raise_floor(cfg: &ReceiverConfig, env: &dyn Env, tx: &Journal) -> Result<(), String> {
@@ -2533,6 +2613,17 @@ fn resume_transition(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Outcome>
         return Ok(());
     }
 
+    // A journal whose target is below the floor (a stale or restored journal) is never resumed.
+    if let Err(Outcome::Failed { detail, .. }) = floor_permits(cfg, env, &tx.target) {
+        tx.detail = Some(detail.clone());
+        close_transition(cfg, env, &mut tx, Phase::Superseded);
+        eprintln!(
+            "nixdeploy: receive: the unfinished transition to {:?} is closed, not resumed: {}",
+            tx.target, detail
+        );
+        return Ok(());
+    }
+
     eprintln!(
         "nixdeploy: receive: resuming the unfinished transition to {:?} (phase {:?}, started at {})",
         tx.target, tx.phase, tx.started_at
@@ -2694,7 +2785,22 @@ fn fail_transition(
     detail: String,
 ) -> Outcome {
     if tx.past_no_return() {
-        return block_transition(cfg, env, tx, detail);
+        return block_transition(
+            cfg,
+            env,
+            tx,
+            detail,
+            "the signed release forbids going back",
+        );
+    }
+    if tx.target != tx.predecessor && floor_permits(cfg, env, &tx.predecessor).is_err() {
+        return block_transition(
+            cfg,
+            env,
+            tx,
+            detail,
+            "the predecessor is below this plane's floor",
+        );
     }
     if tx.target == tx.predecessor {
         tx.needs = Some(
@@ -2721,6 +2827,7 @@ fn block_transition(
     env: &dyn Env,
     tx: &mut Journal,
     detail: String,
+    why: &str,
 ) -> Outcome {
     let needs = tx.needs.clone().unwrap_or_else(|| {
         "the target to become healthy, or a newer publication that repairs it".to_string()
@@ -2730,10 +2837,11 @@ fn block_transition(
     Outcome::Failed {
         stage: Stage::Blocked,
         detail: format!(
-            "{}; the signed release forbids going back to {:?} from this point, so nothing was \
-             rolled back and nothing is pinned: the machine is left as it is and the next run \
-             continues this transition forward. It needs: {}. Journal: {}",
+            "{}; {} (going back to {:?} is not allowed), so nothing was rolled back and nothing \
+             is pinned: the machine is left as it is and the next run continues this transition \
+             forward. It needs: {}. Journal: {}",
             detail,
+            why,
             tx.predecessor,
             needs,
             transition::journal_path(cfg).display()
@@ -2801,6 +2909,16 @@ fn complete_pending_switch(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Ou
             current, detail
         ),
     })?;
+    // An active closure below the floor (an operator's rollback, a boot fallback) is not
+    // completed: that would restart its old writer on the new layout. The run goes on, forward:
+    // the switch to the published target re-reads the same work lists.
+    if let Err(Outcome::Failed { detail, .. }) = check_floor(cfg, &current, &shipped) {
+        eprintln!(
+            "nixdeploy: receive: not completing the interrupted switch of {:?}: {}",
+            current, detail
+        );
+        return Ok(());
+    }
     let mut tx = Journal::intent(cfg, &current, &current, None, env.now_unix());
     if let Some(contract) = &shipped.contract {
         tx.expected_mounts = contract.mounts.clone();
@@ -3693,6 +3811,18 @@ fn parse_substituters(json: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every activation of a closure goes through `attempt_activation`, and every rollback
+    /// through `guarded_rollback`: both ask the floor first. A new path that calls the activator
+    /// or the rollback itself would skip that, so the calls are counted: add a path, and this
+    /// test says to route it through those two functions instead.
+    #[test]
+    fn the_activator_and_the_rollback_are_each_called_from_one_guarded_place() {
+        let code = include_str!("receive.rs");
+        let code = code.split("\nmod tests {").next().unwrap();
+        assert_eq!(code.matches("activate::activate(").count(), 1);
+        assert_eq!(code.matches("activate::rollback(").count(), 1);
+    }
     use std::cell::RefCell;
 
     #[test]

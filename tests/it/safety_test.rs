@@ -2256,3 +2256,107 @@ fn a_unit_that_does_not_settle_in_time_still_fails_the_gate() {
     }
     assert!(!lines(&rollbacks).is_empty());
 }
+
+// ---- delta review: no activation of any kind may put a closure below the floor on the machine ----
+
+fn set_floor(config: &Path, epoch: u64) {
+    fs::write(
+        state_dir(config).join("floor-nixos.json"),
+        serde_json::json!({ "version": 1, "plane": "nixos", "epoch": epoch, "raisedBy": "x", "at": 1 })
+            .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn pending_completion_does_not_re_activate_a_current_closure_below_the_floor() {
+    let fixture = Fixture::new("dr-pending-floor", None);
+    let config = fixture.config(Some(10_000), None, false);
+    let leftover = fixture.dir.join("start-list");
+    fs::write(&leftover, b"service.a\n").unwrap();
+    let log = fixture.dir.join("activations.log");
+    let activate = sh(&format!(
+        "printf %s $0 > {state}; echo $0 >> {log}; rm -f {leftover}",
+        state = fixture.state.display(),
+        log = log.display(),
+        leftover = leftover.display()
+    ));
+    patch_config(&config, |doc| {
+        doc["activation"]["activate"] = activate.into();
+        doc["activation"]["pending"] = sh(&format!("test -e {}", leftover.display())).into();
+    });
+    set_floor(&config, 2);
+    let env = fixture.env(None);
+    declare(&env, OLD_PATH, None);
+    declare(
+        &env,
+        NEW_PATH,
+        Some(serde_json::json!({ "stateEpoch": 2, "noReturnFrom": "switch" })),
+    );
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        !lines(&log).contains(&OLD_PATH.to_string()),
+        "a closure below the floor was activated by pending completion: {:?}",
+        lines(&log)
+    );
+    assert!(
+        matches!(outcome, Outcome::Converged { .. }),
+        "the run still goes forward: {outcome:?}"
+    );
+}
+
+#[test]
+fn a_rollback_never_activates_a_predecessor_below_the_floor() {
+    let fixture = Fixture::new("dr-rollback-floor", None);
+    let (config, _log, rollbacks) = failing_switch_config(&fixture, 4);
+    set_floor(&config, 2);
+    let env = fixture.env(None);
+    declare(&env, OLD_PATH, None);
+    // Y declares an epoch but no point of no return (the natural clean-up after the change).
+    declare(&env, NEW_PATH, Some(serde_json::json!({ "stateEpoch": 2 })));
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        lines(&rollbacks).is_empty(),
+        "the receiver rolled back to a closure below the floor"
+    );
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Failed {
+                stage: Stage::Blocked,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        fixture.current_path(),
+        NEW_PATH,
+        "the machine is left going forward"
+    );
+}
+
+#[test]
+fn a_stale_journal_whose_target_is_below_the_floor_is_not_resumed() {
+    let fixture = Fixture::new("dr-resume-floor", None);
+    let config = fixture.config(Some(10_000), None, false);
+    let log = logging_activation(&fixture, &config, None);
+    set_floor(&config, 2);
+    seed_journal(&config, OTHER, OLD_PATH, Phase::Switching);
+    let mut env = fixture.env(None);
+    env.present.insert(OTHER.to_string());
+    declare(&env, OTHER, None); // epoch 0
+    declare(&env, NEW_PATH, Some(serde_json::json!({ "stateEpoch": 2 })));
+
+    let _ = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        !lines(&log).contains(&OTHER.to_string()),
+        "resume activated a target below the floor: {:?}",
+        lines(&log)
+    );
+}
