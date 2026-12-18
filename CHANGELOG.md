@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- receiver: the whole gate has ONE declared deadline, `gateDeadlineSeconds` (default 600): the `healthGate` commands and the contract (state, readiness and failed-units probes, settle and stable waits) share it. A probe still running when it passes is killed with its process group and the gate FAILS with "timed out ... while <step>"; the journal keeps the same words. A deferred unit's start is bounded (30 s) and only ever a note. A hung probe can no longer hold the run, and its lock, forever.
 - contract: a crash-looping unit does not pass by flickering `active`. The state command may print `systemctl show` form (`ActiveState=`, `SubState=`, `NRestarts=`); a must-run unit in `auto-restart` fails at once (no settle wait for a failure in progress), and with `contract.stableSeconds` every must-run unit must STAY active, unrestarted, for that period before the contract passes. A bare state word keeps working (state only).
 - contract: when the failed units could not be listed BEFORE the activation, the gate is `unavailable` (no verdict, no rollback), not a pass on notes alone: a unit the switch broke cannot be told from one that was already failing.
 - receiver: a declared point of no return applies only to a transition that CHANGES the state epoch. `transition.noReturnFrom` is host configuration, so every later closure of the host carries it; a switch to a closure of the same epoch as the one running changes no state format and keeps the ordinary rollback and pin.

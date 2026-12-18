@@ -2667,3 +2667,102 @@ fn a_unit_that_stays_active_for_the_stable_period_passes() {
         "the stable period was waited"
     );
 }
+
+// ---- delta review: the whole gate has one declared deadline ----
+
+fn hangs() -> String {
+    // A probe that never answers. `exec` so the shell is the sleep and a kill ends it.
+    sh("exec /bin/sleep 120")
+}
+
+#[test]
+fn a_hung_health_gate_command_times_out_instead_of_holding_the_run_forever() {
+    let fixture = Fixture::new("dr-gate-hung", None);
+    let (config, _log, rollbacks) = failing_switch_config(&fixture, 0);
+    patch_config(&config, |doc| {
+        doc["healthGate"] = serde_json::json!([hangs()]);
+        doc["gateDeadlineSeconds"] = 1.into();
+    });
+    let env = fixture.env(None);
+    let started = std::time::Instant::now();
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    let detail = failed_gate_detail(&outcome);
+    assert!(detail.contains("timed out"), "{detail}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        !lines(&rollbacks).is_empty(),
+        "a gate that cannot answer is a failed gate: rolled back"
+    );
+    let end = journal(&config).unwrap();
+    assert!(
+        end.detail.as_deref().unwrap_or("").contains("timed out"),
+        "the journal says where: {:?}",
+        end.detail
+    );
+}
+
+#[test]
+fn a_hung_contract_probe_times_out_with_the_step_named() {
+    let fixture = Fixture::new("dr-probe-hung", None);
+    let units = Units::new(&fixture);
+    let env = fixture.env(None);
+    let (config, _rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "baseline": ["core.service"] }),
+    );
+    let mut shipped: serde_json::Value =
+        serde_json::from_str(env.shipped.borrow()[NEW_PATH].as_ref().unwrap()).unwrap();
+    shipped["contract"]["stateCommand"] = hangs().into();
+    env.shipped
+        .borrow_mut()
+        .insert(NEW_PATH.to_string(), Some(shipped.to_string()));
+    patch_config(&config, |doc| {
+        doc["gateDeadlineSeconds"] = 1.into();
+    });
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    let detail = failed_gate_detail(&outcome);
+    assert!(
+        detail.contains("timed out") && detail.contains("core.service"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn a_deferred_unit_whose_start_hangs_is_a_note_not_a_failed_gate() {
+    let fixture = Fixture::new("dr-deferred-hung", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "active");
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "baseline": ["core.service"], "deferred": ["delivery-time.service"] }),
+    );
+    let mut shipped: serde_json::Value =
+        serde_json::from_str(env.shipped.borrow()[NEW_PATH].as_ref().unwrap()).unwrap();
+    shipped["contract"]["startCommand"] = hangs().into();
+    env.shipped
+        .borrow_mut()
+        .insert(NEW_PATH.to_string(), Some(shipped.to_string()));
+    patch_config(&config, |doc| {
+        doc["gateDeadlineSeconds"] = 2.into();
+    });
+    let started = std::time::Instant::now();
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(lines(&rollbacks).is_empty());
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}

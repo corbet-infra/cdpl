@@ -311,13 +311,23 @@ pub fn run_with_arguments(
     command: &str,
     arguments: &[&str],
 ) -> Result<RawCommandResult, AdapterError> {
+    run_with_arguments_until(command, arguments, None)
+}
+
+/// `run_with_arguments` that kills the command at `deadline` (reported as `CouldNotRun` with
+/// [`TIMED_OUT`]).
+pub fn run_with_arguments_until(
+    command: &str,
+    arguments: &[&str],
+    deadline: Option<std::time::Instant>,
+) -> Result<RawCommandResult, AdapterError> {
     let argv = tokenize(command).map_err(|e| AdapterError::Tokenize(command.to_string(), e))?;
     let (bin, base_args) = argv
         .split_first()
         .ok_or_else(|| AdapterError::Tokenize(command.to_string(), "empty command".to_string()))?;
     let mut args: Vec<String> = base_args.to_vec();
     args.extend(arguments.iter().map(|argument| argument.to_string()));
-    Ok(run_raw(bin, &args))
+    Ok(run_raw_until(bin, &args, deadline))
 }
 
 /// The result of running the full `healthGate` list. Stops at the first command that is not
@@ -345,6 +355,16 @@ pub enum HealthGateOutcome {
 /// commands exited zero" is true, and `modules/default.nix` does not require at least one
 /// health check to be configured.
 pub fn run_health_gate(commands: &[String]) -> HealthGateOutcome {
+    run_health_gate_until(commands, None)
+}
+
+/// `run_health_gate` with a deadline for the whole list: a command that is still running when it
+/// passes is killed and the gate FAILS ("timed out"): a probe that cannot answer is not a pass,
+/// and without a bound one hung probe holds the receiver run, and its lock, forever.
+pub fn run_health_gate_until(
+    commands: &[String],
+    deadline: Option<std::time::Instant>,
+) -> HealthGateOutcome {
     for cmd in commands {
         let argv = match tokenize(cmd) {
             Ok(a) => a,
@@ -362,17 +382,26 @@ pub fn run_health_gate(commands: &[String]) -> HealthGateOutcome {
             };
         };
 
-        match Command::new(bin).args(args).status() {
+        match run_bounded(bin, args, false, deadline) {
             // The process never started at all -- missing binary, bad interpreter path, no
             // exec permission. This is a BROKEN PROBE, not an unhealthy machine.
-            Err(e) => {
+            Err(BoundedError::Spawn(e)) => {
                 return HealthGateOutcome::Unavailable {
                     command: cmd.clone(),
-                    detail: e.to_string(),
+                    detail: e,
                 }
             }
-            Ok(status) if status.success() => continue,
-            Ok(status) => {
+            Err(BoundedError::TimedOut) => {
+                return HealthGateOutcome::Failed {
+                    command: cmd.clone(),
+                    detail: format!(
+                        "{}: the gate deadline passed while it was running",
+                        TIMED_OUT
+                    ),
+                }
+            }
+            Ok((status, _)) if status.success() => continue,
+            Ok((status, _)) => {
                 return HealthGateOutcome::Failed {
                     command: cmd.clone(),
                     detail: format!("exited {}", status),
@@ -388,21 +417,29 @@ pub fn run_health_gate(commands: &[String]) -> HealthGateOutcome {
 /// for every state but one. Output that is empty is an error (the question was not answered), and
 /// so is a command that cannot be run.
 pub fn capture_with_arguments(command: &str, arguments: &[&str]) -> Result<String, String> {
+    capture_with_arguments_until(command, arguments, None)
+}
+
+/// `capture_with_arguments` that gives up (`Err` starting with [`TIMED_OUT`]) at `deadline`.
+pub fn capture_with_arguments_until(
+    command: &str,
+    arguments: &[&str],
+    deadline: Option<std::time::Instant>,
+) -> Result<String, String> {
     let argv = tokenize(command)?;
     let (bin, base_args) = argv
         .split_first()
         .ok_or_else(|| "empty command".to_string())?;
-    let output = Command::new(bin)
-        .args(base_args)
-        .args(arguments)
-        .output()
-        .map_err(|e| format!("could not run {:?}: {}", command, e))?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let mut args: Vec<String> = base_args.to_vec();
+    args.extend(arguments.iter().map(|a| a.to_string()));
+    let (status, stdout) = match run_bounded(bin, &args, true, deadline) {
+        Ok(done) => done,
+        Err(BoundedError::Spawn(e)) => return Err(format!("could not run {:?}: {}", command, e)),
+        Err(BoundedError::TimedOut) => return Err(format!("{}: {:?}", TIMED_OUT, command)),
+    };
+    let text = String::from_utf8_lossy(&stdout).trim().to_string();
     if text.is_empty() {
-        return Err(format!(
-            "{:?} printed nothing (exit {})",
-            command, output.status
-        ));
+        return Err(format!("{:?} printed nothing (exit {})", command, status));
     }
     Ok(text)
 }
@@ -410,13 +447,19 @@ pub fn capture_with_arguments(command: &str, arguments: &[&str]) -> Result<Strin
 /// Runs a probe command: `Ok(true)` when it exits zero, `Ok(false)` when it exits non-zero,
 /// `Err` when it could not be run at all.
 pub fn probe(cmd: &str) -> Result<bool, String> {
+    probe_until(cmd, None)
+}
+
+/// `probe` that gives up (`Err` starting with [`TIMED_OUT`]) at `deadline`.
+pub fn probe_until(cmd: &str, deadline: Option<std::time::Instant>) -> Result<bool, String> {
     let argv = tokenize(cmd)?;
     let (bin, args) = argv
         .split_first()
         .ok_or_else(|| "empty command".to_string())?;
-    match Command::new(bin).args(args).status() {
-        Ok(status) => Ok(status.success()),
-        Err(e) => Err(format!("could not run: {}", e)),
+    match run_bounded(bin, args, false, deadline) {
+        Ok((status, _)) => Ok(status.success()),
+        Err(BoundedError::Spawn(e)) => Err(format!("could not run: {}", e)),
+        Err(BoundedError::TimedOut) => Err(format!("{}: {:?}", TIMED_OUT, cmd)),
     }
 }
 
@@ -448,13 +491,82 @@ pub fn run_guard(cmd: &str) -> Result<(), String> {
     }
 }
 
+/// Why a bounded run did not produce a status.
+enum BoundedError {
+    Spawn(String),
+    TimedOut,
+}
+
+/// The text a bounded run that ran out of time is reported with; `contract.rs` recognises it.
+pub const TIMED_OUT: &str = "timed out";
+
+/// Runs `bin args`, waiting at most until `deadline` (`None`: as long as it takes, as before). A
+/// process that outlives the deadline is killed together with its process group, so a probe that
+/// forked a hanging child leaves nothing behind. With `capture` its standard output is returned.
+fn run_bounded(
+    bin: &str,
+    args: &[String],
+    capture: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<(std::process::ExitStatus, Vec<u8>), BoundedError> {
+    use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    let mut command = Command::new(bin);
+    command.args(args).stdin(Stdio::null()).process_group(0);
+    if capture {
+        command.stdout(Stdio::piped());
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| BoundedError::Spawn(e.to_string()))?;
+    let reader = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = out.read_to_end(&mut bytes);
+            bytes
+        })
+    });
+    let collect = |reader: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        reader.and_then(|r| r.join().ok()).unwrap_or_default()
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((status, collect(reader))),
+            Ok(None) => {}
+            Err(e) => return Err(BoundedError::Spawn(e.to_string())),
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            // SAFETY: signalling the process group this function created for the child.
+            unsafe {
+                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = collect(reader);
+            return Err(BoundedError::TimedOut);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn run_raw(bin: &str, args: &[String]) -> RawCommandResult {
-    match Command::new(bin).args(args).status() {
-        Ok(status) => RawCommandResult::Ran {
+    run_raw_until(bin, args, None)
+}
+
+fn run_raw_until(
+    bin: &str,
+    args: &[String],
+    deadline: Option<std::time::Instant>,
+) -> RawCommandResult {
+    match run_bounded(bin, args, false, deadline) {
+        Ok((status, _)) => RawCommandResult::Ran {
             exit_code: status.code(),
             success: status.success(),
         },
-        Err(e) => RawCommandResult::CouldNotRun(e.to_string()),
+        Err(BoundedError::Spawn(e)) => RawCommandResult::CouldNotRun(e),
+        Err(BoundedError::TimedOut) => RawCommandResult::CouldNotRun(TIMED_OUT.to_string()),
     }
 }
 

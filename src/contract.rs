@@ -121,6 +121,10 @@ pub struct Contract {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Verdict {
+    /// Set when the judgement ran out of its deadline: where it was. The gate then fails
+    /// ("timed out"): a probe that cannot answer is not a pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<String>,
     /// Required facts that do not hold. Any entry fails the gate.
     pub fatal: Vec<String>,
     /// Probes that could not run. Not a verdict on the machine; the gate is `unavailable`.
@@ -131,7 +135,7 @@ pub struct Verdict {
 
 impl Verdict {
     pub fn is_clean(&self) -> bool {
-        self.fatal.is_empty() && self.unavailable.is_empty()
+        self.fatal.is_empty() && self.unavailable.is_empty() && self.timed_out.is_none()
     }
 }
 
@@ -142,6 +146,11 @@ fn default_settle_seconds() -> u64 {
 /// How often an `activating` unit is asked again while it settles.
 const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// At most this long is spent waiting for one deferred unit's start to return: such a unit
+/// depends on something the activation restarts and may legitimately take a while, and it
+/// reports its own result; the gate does not wait for it.
+const DEFERRED_START_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
 const MOUNTINFO: &str = "/proc/self/mountinfo";
 
 /// The names of the machine's failed units according to the contract's `failedCommand`: `None`
@@ -150,7 +159,8 @@ const MOUNTINFO: &str = "/proc/self/mountinfo";
 /// already failing.
 pub fn failed_units(contract: &Contract) -> Option<Vec<String>> {
     let command = contract.failed_command.as_deref()?;
-    match activate::capture_with_arguments(command, &[]) {
+    let bound = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    match activate::capture_with_arguments_until(command, &[], Some(bound)) {
         Ok(listing) => Some(unit_names(&listing)),
         Err(e) if e.contains("printed nothing") => Some(Vec::new()),
         Err(_) => None,
@@ -189,6 +199,7 @@ pub fn judge(
     contract: &Contract,
     repair: Option<Result<(), String>>,
     failed_before: FailedBefore<'_>,
+    deadline: std::time::Instant,
 ) -> Verdict {
     let mut verdict = Verdict::default();
 
@@ -229,16 +240,22 @@ pub fn judge(
                 "the contract names units but declares no stateCommand to ask their state"
                     .to_string(),
             ),
-            Some(command) => judge_units(contract, command, &expected, &mut verdict),
+            Some(command) => judge_units(contract, command, &expected, deadline, &mut verdict),
         }
     }
 
     for command in &contract.readiness {
-        match activate::probe(command) {
+        if verdict.timed_out.is_some() {
+            break;
+        }
+        match activate::probe_until(command, Some(deadline)) {
             Ok(true) => {}
             Ok(false) => verdict
                 .fatal
                 .push(format!("readiness command {:?} did not succeed", command)),
+            Err(e) if e.starts_with(activate::TIMED_OUT) => {
+                verdict.timed_out = Some(format!("running the readiness command {:?}", command))
+            }
             Err(e) => verdict
                 .unavailable
                 .push(format!("readiness command {:?}: {}", command, e)),
@@ -252,11 +269,15 @@ pub fn judge(
         ));
     }
 
-    if let Some(command) = contract.failed_command.as_deref() {
+    if let (Some(command), None) = (contract.failed_command.as_deref(), &verdict.timed_out) {
         // An empty listing is the healthy answer for a failed-units query: not an error.
-        let after = match activate::capture_with_arguments(command, &[]) {
+        let after = match activate::capture_with_arguments_until(command, &[], Some(deadline)) {
             Ok(listing) => Ok(unit_names(&listing)),
             Err(e) if e.contains("printed nothing") => Ok(Vec::new()),
+            Err(e) if e.starts_with(activate::TIMED_OUT) => {
+                verdict.timed_out = Some("listing the failed units".to_string());
+                Err(e)
+            }
             Err(e) => Err(e),
         };
         if matches!(failed_before, FailedBefore::Missing) {
@@ -320,15 +341,34 @@ pub fn judge(
     // is ready, and what they report is their own.
     if verdict.is_clean() {
         for unit in &contract.deferred {
+            if std::time::Instant::now() >= deadline {
+                verdict.notes.push(format!(
+                    "{} was not started: the gate deadline passed",
+                    unit
+                ));
+                continue;
+            }
             match contract.start_command.as_deref() {
                 None => verdict.notes.push(format!(
                     "{} is deferred but the contract declares no startCommand",
                     unit
                 )),
-                Some(command) => match activate::run_with_arguments(command, &[unit]) {
+                Some(command) => match activate::run_with_arguments_until(
+                    command,
+                    &[unit],
+                    Some(deadline.min(std::time::Instant::now() + DEFERRED_START_BOUND)),
+                ) {
                     Ok(raw) if raw.succeeded() => verdict
                         .notes
                         .push(format!("{} started once the rest was ready", unit)),
+                    Ok(activate::RawCommandResult::CouldNotRun(why))
+                        if why == activate::TIMED_OUT =>
+                    {
+                        verdict.notes.push(format!(
+                            "{} did not answer its start in time and was left to start on its own",
+                            unit
+                        ))
+                    }
                     Ok(raw) => verdict.notes.push(format!(
                         "{} was started once the rest was ready and reports its own failure: {}",
                         unit, raw
@@ -394,8 +434,9 @@ impl UnitState {
     }
 }
 
-fn ask(command: &str, unit: &str) -> Result<UnitState, String> {
-    activate::capture_with_arguments(command, &[unit]).map(|text| UnitState::parse(&text))
+fn ask_until(command: &str, unit: &str, deadline: std::time::Instant) -> Result<UnitState, String> {
+    activate::capture_with_arguments_until(command, &[unit], Some(deadline))
+        .map(|text| UnitState::parse(&text))
 }
 
 /// Judges the state of every unit the contract names: wait (bounded) for units that are still
@@ -406,17 +447,22 @@ fn judge_units(
     contract: &Contract,
     command: &str,
     expected: &[(String, ExpectedState)],
+    deadline: std::time::Instant,
     verdict: &mut Verdict,
 ) {
     use std::time::{Duration, Instant};
 
+    // Every question to the state command is bounded by the gate's deadline.
+    let ask = |unit: &str| ask_until(command, unit, deadline);
+
     let mut states: Vec<(String, ExpectedState, Result<UnitState, String>)> = expected
         .iter()
-        .map(|(unit, want)| (unit.clone(), *want, ask(command, unit)))
+        .map(|(unit, want)| (unit.clone(), *want, ask(unit)))
         .collect();
 
     // Phase 1, settle: units that are still starting get a bounded wait. One deadline for all.
-    let settle_until = Instant::now() + Duration::from_secs(contract.settle_seconds);
+    let settle_until =
+        (Instant::now() + Duration::from_secs(contract.settle_seconds)).min(deadline);
     while Instant::now() < settle_until
         && states.iter().any(|(_, want, state)| {
             *want == ExpectedState::Active && matches!(state, Ok(s) if s.coming_up())
@@ -425,7 +471,7 @@ fn judge_units(
         std::thread::sleep(SETTLE_POLL);
         for (unit, want, state) in &mut states {
             if *want == ExpectedState::Active && matches!(state, Ok(s) if s.coming_up()) {
-                *state = ask(command, unit);
+                *state = ask(unit);
             }
         }
     }
@@ -440,14 +486,15 @@ fn judge_units(
             })
             .map(|(unit, _, state)| (unit.clone(), state.as_ref().ok().and_then(|s| s.restarts)))
             .collect();
-        let stable_until = Instant::now() + Duration::from_secs(contract.stable_seconds);
+        let stable_until =
+            (Instant::now() + Duration::from_secs(contract.stable_seconds)).min(deadline);
         'watch: while Instant::now() < stable_until && !baseline.is_empty() {
             std::thread::sleep(SETTLE_POLL);
             for (unit, restarts_at_first) in &baseline {
                 if unstable.iter().any(|(u, _)| u == unit) {
                     continue;
                 }
-                match ask(command, unit) {
+                match ask(unit) {
                     Ok(now) => {
                         if !now.running() || now.crash_looping() {
                             unstable.push((
@@ -482,6 +529,11 @@ fn judge_units(
 
     for (unit, want, state) in &states {
         match state {
+            Err(e) if e.starts_with(activate::TIMED_OUT) => {
+                verdict
+                    .timed_out
+                    .get_or_insert(format!("asking the state of {}", unit));
+            }
             Err(e) => verdict
                 .unavailable
                 .push(format!("the state of {} could not be read: {}", unit, e)),
@@ -557,6 +609,10 @@ fn unescape_mount(field: &str) -> String {
 mod tests {
     use super::*;
 
+    fn far() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(60)
+    }
+
     #[test]
     fn mount_points_are_field_five_with_escapes_decoded() {
         let listing =
@@ -586,13 +642,19 @@ mod tests {
             baseline: vec!["sshd.service".to_string()],
             ..Contract::default()
         };
-        let verdict = judge(&contract, None, FailedBefore::NotApplicable);
+        let verdict = judge(&contract, None, FailedBefore::NotApplicable, far());
         assert!(verdict.fatal.is_empty());
         assert_eq!(verdict.unavailable.len(), 1);
     }
 
     #[test]
     fn an_empty_contract_is_clean() {
-        assert!(judge(&Contract::default(), None, FailedBefore::NotApplicable).is_clean());
+        assert!(judge(
+            &Contract::default(),
+            None,
+            FailedBefore::NotApplicable,
+            far()
+        )
+        .is_clean());
     }
 }

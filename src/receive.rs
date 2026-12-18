@@ -103,6 +103,12 @@ pub struct ReceiverConfig {
     /// rendered this file is this same list.
     #[serde(default)]
     pub health_gate: Vec<String>,
+    /// One deadline, in seconds, for the whole health gate of a target: its `healthGate` commands
+    /// and its contract (probes, settle and stable waits). When it passes, the running probe is
+    /// killed and the gate FAILS with "timed out" naming the step; the journal keeps the same
+    /// words. Without it a hung probe holds the receiver run, and the run lock, forever.
+    #[serde(default = "default_gate_deadline_seconds")]
+    pub gate_deadline_seconds: u64,
     /// Whether a failed activation is retried once (`activate_with_retry`) before its target is
     /// pinned. Absent means yes; `false` keeps the single attempt.
     #[serde(default = "default_true")]
@@ -214,6 +220,10 @@ pub struct ReimageConfig {
 pub struct BootRoleReconcileConfig {
     pub command: String,
     pub role: BootRole,
+}
+
+fn default_gate_deadline_seconds() -> u64 {
+    600
 }
 
 fn default_true() -> bool {
@@ -2582,8 +2592,20 @@ fn run_gate(
     stage: GateStage,
     failed_before: crate::contract::FailedBefore<'_>,
 ) -> activate::HealthGateOutcome {
-    match activate::run_health_gate(&shipped.gate) {
+    // ONE deadline for the whole gate (its commands and the contract): without it a hung probe
+    // holds this run, and its lock, forever.
+    let seconds = cfg.gate_deadline_seconds;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    match activate::run_health_gate_until(&shipped.gate, Some(deadline)) {
         activate::HealthGateOutcome::Passed => {}
+        activate::HealthGateOutcome::Failed { command, detail }
+            if detail.starts_with(activate::TIMED_OUT) =>
+        {
+            return activate::HealthGateOutcome::Failed {
+                command,
+                detail: format!("{} after {} s (gateDeadlineSeconds)", detail, seconds),
+            }
+        }
         other => return other,
     }
     let Some(contract) = &shipped.contract else {
@@ -2597,12 +2619,22 @@ fn run_gate(
             None
         }
     };
-    let verdict = crate::contract::judge(&contract, repair, failed_before);
+    let verdict = crate::contract::judge(&contract, repair, failed_before, deadline);
     record_contract_verdict(cfg, env, target, &verdict);
     for note in &verdict.notes {
         eprintln!("nixdeploy: receive: contract: {}", note);
     }
-    if !verdict.fatal.is_empty() {
+    if let Some(wher) = &verdict.timed_out {
+        activate::HealthGateOutcome::Failed {
+            command: "contract".to_string(),
+            detail: format!(
+                "{} after {} s (gateDeadlineSeconds) while {}",
+                activate::TIMED_OUT,
+                seconds,
+                wher
+            ),
+        }
+    } else if !verdict.fatal.is_empty() {
         activate::HealthGateOutcome::Failed {
             command: "contract".to_string(),
             detail: verdict.fatal.join("; "),
@@ -2887,6 +2919,8 @@ fn fail_transition(
     }
     let target = tx.target.clone();
     let predecessor = tx.predecessor.clone();
+    // The journal keeps what went wrong, in the same words (a gate that timed out says where).
+    tx.detail = Some(detail.clone());
     let outcome = reject_and_rollback(cfg, env, &target, &predecessor, stage, detail);
     close_transition(cfg, env, tx, Phase::RolledBack);
     outcome
