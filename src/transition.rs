@@ -384,3 +384,58 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// What a closure declares about its own transition in its shipped receiver config
+/// (`nixdeploy.receiver.transition`). It lives IN THE CLOSURE, so it is covered by the closure
+/// the release signs and travels with it into every later publication that names it; a promotion
+/// flag, by contrast, belongs to one promotion and is gone from the next.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShippedTransition {
+    /// From where the predecessor may not run again (`release::NoReturnPoint`).
+    #[serde(default)]
+    pub no_return_from: Option<NoReturnPoint>,
+    /// What an operator must do or wait for when the transition cannot complete.
+    #[serde(default)]
+    pub needs: Option<String>,
+    /// The version of the persistent state this closure reads and writes. A closure without a
+    /// declaration is epoch 0. Crossing the point of no return raises the plane's floor to this.
+    #[serde(default)]
+    pub state_epoch: Option<u64>,
+    /// The epoch this closure knows how to migrate back from: the one declared way below the
+    /// floor (a procedure that reads the newer layout, not just the old software).
+    #[serde(default)]
+    pub migrates_from: Option<u64>,
+}
+
+/// The declaration in force: the closure's own and the release's, whichever are present. Where
+/// both name a point, the EARLIER wins: nothing weakens a declaration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectiveTransition {
+    pub no_return_from: Option<NoReturnPoint>,
+    pub needs: Option<String>,
+    pub state_epoch: Option<u64>,
+    pub migrates_from: Option<u64>,
+}
+
+pub fn combine(
+    release: Option<&crate::release::TransitionDeclaration>,
+    shipped: Option<&ShippedTransition>,
+) -> EffectiveTransition {
+    let points = [
+        release.map(|r| r.no_return_from),
+        shipped.and_then(|s| s.no_return_from),
+    ];
+    let rank = |point: &NoReturnPoint| match point {
+        NoReturnPoint::Switch => 0,
+        NoReturnPoint::Gate => 1,
+    };
+    EffectiveTransition {
+        no_return_from: points.into_iter().flatten().min_by_key(rank),
+        needs: shipped
+            .and_then(|s| s.needs.clone())
+            .or_else(|| release.and_then(|r| r.needs.clone())),
+        state_epoch: shipped.and_then(|s| s.state_epoch),
+        migrates_from: shipped.and_then(|s| s.migrates_from),
+    }
+}

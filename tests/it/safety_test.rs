@@ -1786,3 +1786,94 @@ fn a_contract_run_with_notes_is_visible_in_the_metrics() {
         fixture.metrics_text()
     );
 }
+
+// B1 and B2: the declaration belongs to the closure, and a floor keeps the old one from coming back
+
+/// The receiver config a closure ships, with the transition it declares (`None`: a closure of
+/// before the change, which knows nothing of epochs).
+fn closure_config(transition: Option<serde_json::Value>) -> String {
+    let mut doc = serde_json::json!({
+        "plane": { "name": "nixos", "backend": "nixos" },
+        "healthGate": [],
+    });
+    if let Some(transition) = transition {
+        doc["transition"] = transition;
+    }
+    doc.to_string()
+}
+
+fn declare(
+    env: &crate::pipeline_test::TestEnv,
+    closure: &str,
+    transition: Option<serde_json::Value>,
+) {
+    env.shipped
+        .borrow_mut()
+        .insert(closure.to_string(), Some(closure_config(transition)));
+}
+
+fn storage_closure() -> serde_json::Value {
+    serde_json::json!({
+        "noReturnFrom": "switch",
+        "needs": "the new storage writer on the new layout",
+        "stateEpoch": 2
+    })
+}
+
+#[test]
+fn the_declaration_shipped_in_the_closure_holds_when_the_release_does_not_carry_it() {
+    // The release (a later, unrelated promotion; an operator who forgot the flag) names the
+    // closure WITHOUT a transition. The closure itself says it may not be undone.
+    let fixture = Fixture::new("b1-closure", None);
+    let origin = Origin::new(&fixture);
+    origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    let (config, _log, rollbacks) = failing_switch_config(&fixture, 4);
+    let env = v4_env(&fixture, &origin);
+    declare(&env, NEW_PATH, Some(storage_closure()));
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Failed {
+                stage: Stage::Blocked,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(
+        lines(&rollbacks).is_empty(),
+        "never back to the predecessor"
+    );
+    assert_eq!(fixture.current_path(), NEW_PATH);
+}
+
+#[test]
+fn the_earlier_of_the_two_declared_points_applies() {
+    let fixture = Fixture::new("b1-earliest", None);
+    let origin = Origin::new(&fixture);
+    let release_says_gate = TransitionDeclaration {
+        no_return_from: NoReturnPoint::Gate,
+        needs: None,
+    };
+    origin.promote(NEW_PATH, 1, Some(release_says_gate), None, WHEN_1);
+    let (config, _log, rollbacks) = failing_switch_config(&fixture, 4);
+    let env = v4_env(&fixture, &origin);
+    declare(&env, NEW_PATH, Some(storage_closure())); // the closure says: from the switch
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Failed {
+                stage: Stage::Blocked,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(lines(&rollbacks).is_empty());
+}

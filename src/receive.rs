@@ -598,6 +598,8 @@ struct Shipped {
     /// Where the TARGET's own receiver reads its publication from, when its config says: the
     /// contract's repair check asks whether the generation being activated can still read one.
     manifest: Option<ManifestConfig>,
+    /// What the closure declares about going back from it (`transition.rs`).
+    transition: Option<transition::ShippedTransition>,
 }
 
 /// How the closure `target` is to be judged: the `healthGate` and the contract of ITS OWN rendered
@@ -642,6 +644,8 @@ fn judge_shipped(
         contract: Option<Contract>,
         #[serde(default)]
         manifest: Option<ManifestConfig>,
+        #[serde(default)]
+        transition: Option<transition::ShippedTransition>,
     }
 
     let place = shipped_config_path(cfg.plane.backend);
@@ -674,6 +678,7 @@ fn judge_shipped(
         gate: shipped.health_gate,
         contract: shipped.contract,
         manifest: shipped.manifest,
+        transition: shipped.transition,
     })
 }
 
@@ -3015,10 +3020,12 @@ fn converge_following(
         tx.failed_before = crate::contract::failed_units(contract);
     }
     tx.pointer_generation = target.pointer.as_ref().map(|p| p.generation);
-    if let Some(declaration) = &target.transition {
-        tx.no_return_from = Some(declaration.no_return_from);
-        tx.needs = declaration.needs.clone();
-    }
+    let declared = transition::combine(
+        target.transition.as_ref(),
+        target_shipped.transition.as_ref(),
+    );
+    tx.no_return_from = declared.no_return_from;
+    tx.needs = declared.needs;
     if let Err(detail) = transition::store(cfg, &mut tx, env.now_unix()) {
         return Outcome::Failed {
             stage: Stage::State,
