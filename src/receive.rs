@@ -873,9 +873,15 @@ fn pointer_result_path(cfg: &ReceiverConfig) -> PathBuf {
 struct PointerMark {
     version: u32,
     plane: String,
+    #[serde(default = "first_epoch")]
+    origin_epoch: u64,
     generation: u64,
     deployment_set_id: String,
     accepted_at: u64,
+}
+
+fn first_epoch() -> u64 {
+    1
 }
 
 fn load_pointer_mark(cfg: &ReceiverConfig) -> Result<Option<PointerMark>, String> {
@@ -906,6 +912,7 @@ fn store_pointer_mark(
     let mark = PointerMark {
         version: POINTER_MARK_VERSION,
         plane: cfg.plane.name.clone(),
+        origin_epoch: pointer.origin_epoch,
         generation: pointer.generation,
         deployment_set_id: pointer.deployment_set_id.clone(),
         accepted_at: now,
@@ -917,7 +924,18 @@ fn store_pointer_mark(
     fs::create_dir_all(&cfg.state_directory)
         .map_err(|e| format!("preparing {}: {}", cfg.state_directory.display(), e))?;
     atomicfile::write_atomic(&path, &bytes, 0o600)
-        .map_err(|e| format!("persisting the pointer state {}: {}", path.display(), e))
+        .map_err(|e| format!("persisting the pointer state {}: {}", path.display(), e))?;
+    // The directory entry too: a power cut must not make the receiver forget what it accepted
+    // and so reopen a replay window.
+    fs::File::open(&cfg.state_directory)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| {
+            format!(
+                "syncing {} after the pointer state: {}",
+                cfg.state_directory.display(),
+                e
+            )
+        })
 }
 
 /// Decides whether a verified publication may be acted on, by its pointer generation.
@@ -961,17 +979,22 @@ fn admit_pointer(
             })
         }
         (Some(pointer), Some(mark)) => {
-            if pointer.generation < mark.generation {
+            let seen = (mark.origin_epoch, mark.generation);
+            if pointer.order() < seen {
                 measured.replayed = true;
                 Err(refuse(format!(
-                    "pointer generation {} ({}) is older than the newest this plane accepted \
-                     ({}, {}): replay refused",
+                    "pointer generation {} of origin epoch {} ({}) is older than the newest this \
+                     plane accepted (generation {} of epoch {}, {}): replay refused. A restored \
+                     or rebuilt origin must declare a higher origin epoch (`promote --pointer \
+                     --origin-epoch N`)",
                     pointer.generation,
+                    pointer.origin_epoch,
                     pointer.deployment_set_id,
                     mark.generation,
+                    mark.origin_epoch,
                     mark.deployment_set_id
                 )))
-            } else if pointer.generation == mark.generation {
+            } else if pointer.order() == seen {
                 if pointer.deployment_set_id == mark.deployment_set_id {
                     Ok(())
                 } else {
@@ -1010,6 +1033,8 @@ pub enum PointerResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PointerResultEntry {
+    #[serde(default = "first_epoch")]
+    origin_epoch: u64,
     generation: u64,
     deployment_set_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1032,6 +1057,9 @@ struct PointerResultRecord {
     plane: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied_generation: Option<u64>,
+    /// The origin epoch `appliedGeneration` belongs to: (epoch, generation) is the order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_origin_epoch: Option<u64>,
     results: Vec<PointerResultEntry>,
 }
 
@@ -1091,31 +1119,38 @@ fn record_pointer_result(
             version: POINTER_RESULT_VERSION,
             plane: cfg.plane.name.clone(),
             applied_generation: None,
+            applied_origin_epoch: None,
             results: Vec::new(),
         });
     let now = env.now_unix();
+    let order = pointer.order();
     record
         .results
-        .retain(|entry| entry.generation != pointer.generation);
+        .retain(|entry| (entry.origin_epoch, entry.generation) != order);
     if result == PointerResult::Applied {
-        record.applied_generation = Some(
-            record
-                .applied_generation
-                .map_or(pointer.generation, |g| g.max(pointer.generation)),
-        );
+        let applied = record
+            .applied_generation
+            .map(|g| (record.applied_origin_epoch.unwrap_or(1), g));
+        if applied.is_none_or(|applied| applied < order) {
+            record.applied_generation = Some(pointer.generation);
+            record.applied_origin_epoch = Some(pointer.origin_epoch);
+        }
         // A newer application makes every older, unfinished account moot.
         for entry in &mut record.results {
-            if entry.generation < pointer.generation && entry.result != PointerResult::Applied {
+            if (entry.origin_epoch, entry.generation) < order
+                && entry.result != PointerResult::Applied
+            {
                 entry.result = PointerResult::Superseded;
                 entry.detail = Some(format!(
-                    "superseded by the applied generation {}",
-                    pointer.generation
+                    "superseded by the applied generation {} of origin epoch {}",
+                    pointer.generation, pointer.origin_epoch
                 ));
                 entry.at = now;
             }
         }
     }
     record.results.push(PointerResultEntry {
+        origin_epoch: pointer.origin_epoch,
         generation: pointer.generation,
         deployment_set_id: pointer.deployment_set_id.clone(),
         predecessor_deployment_set_id: pointer.predecessor_deployment_set_id.clone(),
@@ -1123,7 +1158,9 @@ fn record_pointer_result(
         detail,
         at: now,
     });
-    record.results.sort_by_key(|entry| entry.generation);
+    record
+        .results
+        .sort_by_key(|entry| (entry.origin_epoch, entry.generation));
     let excess = record.results.len().saturating_sub(POINTER_RESULT_HISTORY);
     record.results.drain(..excess);
     let mut bytes = serde_json::to_vec_pretty(&record).expect("a result record serializes");
@@ -2561,8 +2598,9 @@ fn superseded_by_newer_pointer(cfg: &ReceiverConfig, env: &dyn Env, tx: &Journal
     let accepted = load_pointer_mark(cfg)
         .ok()
         .flatten()
-        .map_or(0, |mark| mark.generation);
-    pointer.generation > blocked_generation && pointer.generation >= accepted
+        .map_or((0, 0), |mark| (mark.origin_epoch, mark.generation));
+    let blocked = (tx.pointer_epoch.unwrap_or(1), blocked_generation);
+    pointer.order() > blocked && pointer.order() >= accepted
 }
 
 /// Judges the machine after a switch and closes the transition: gate passed -> `completed`;
@@ -3113,6 +3151,7 @@ fn converge_following(
         tx.failed_before = crate::contract::failed_units(contract);
     }
     tx.pointer_generation = target.pointer.as_ref().map(|p| p.generation);
+    tx.pointer_epoch = target.pointer.as_ref().map(|p| p.origin_epoch);
     let declared = transition::combine(
         target.transition.as_ref(),
         target_shipped.transition.as_ref(),

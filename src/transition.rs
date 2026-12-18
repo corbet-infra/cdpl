@@ -84,6 +84,9 @@ pub struct Journal {
     /// them: a newer generation may supersede a blocked transition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_generation: Option<u64>,
+    /// The origin epoch of that pointer (`release::PointerDocument::origin_epoch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_epoch: Option<u64>,
     pub phase: Phase,
     /// Mounts the target's contract expects once the transition is over.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -162,6 +165,7 @@ impl Journal {
             predecessor: predecessor.to_string(),
             deployment_set_id,
             pointer_generation: None,
+            pointer_epoch: None,
             phase: Phase::Intent,
             expected_mounts: Vec::new(),
             must_return: Vec::new(),

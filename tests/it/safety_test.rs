@@ -610,7 +610,18 @@ impl Origin {
         outcome
     }
 
+    /// What a receiver that understands pointers reads: the pointer channel when the origin is
+    /// in pointer mode, else the plain one.
     pub(crate) fn channel(&self) -> PathBuf {
+        if self.store.pointer_enabled() {
+            self.dir.join("channels/stable.pointer.json")
+        } else {
+            self.plain_channel()
+        }
+    }
+
+    /// What a receiver that predates pointers reads.
+    pub(crate) fn plain_channel(&self) -> PathBuf {
         self.dir.join("channels/stable.json")
     }
 }
@@ -1463,6 +1474,7 @@ fn two_sets_under_one_generation_and_a_bare_release_after_a_pointer_are_refused(
     .unwrap();
     fs::remove_file(origin.dir.join("pointer-mode")).unwrap();
     origin.store.recover(&origin.key).unwrap();
+    let env = pointer_env(&fixture, &origin); // now reads the plain channel
     match nixdeploy::receive::run_with(&config, &env) {
         Outcome::Failed { stage, detail } => {
             assert_eq!(stage, Stage::Manifest);
@@ -2021,4 +2033,115 @@ fn an_active_closure_below_the_floor_is_not_called_current() {
         ),
         "{outcome:?}"
     );
+}
+
+// B7: two channels, an origin epoch
+
+#[test]
+fn pointer_mode_keeps_the_plain_channel_for_receivers_that_predate_pointers() {
+    let fixture = Fixture::new("b7-two-channels", None);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer().unwrap();
+    let a = origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    origin.promote(OTHER, 2, None, a.deployment_set_id, WHEN_2);
+
+    // A v0.1.0 receiver reads stable.json and knows nothing of pointers: it must still be the bare
+    // release (which that receiver parses), not a pointer it would refuse.
+    let plain = fs::read(origin.plain_channel()).unwrap();
+    let (_, identity) = verify_channel(&plain, &public_key(&fixture)).unwrap();
+    assert!(identity.is_none(), "stable.json must stay a bare release");
+    let pointer = fs::read(origin.dir.join("channels/stable.pointer.json")).unwrap();
+    let (doc, identity) = verify_channel(&pointer, &public_key(&fixture)).unwrap();
+    assert_eq!(identity.unwrap().generation, 2);
+    assert_eq!(
+        verify_release(&plain, &public_key(&fixture))
+            .unwrap()
+            .deployment_set_id,
+        doc.deployment_set_id,
+        "both name the same release"
+    );
+
+    // Recovery rebuilds both.
+    fs::remove_file(origin.plain_channel()).unwrap();
+    fs::remove_file(origin.dir.join("channels/stable.pointer.json")).unwrap();
+    origin.store.recover(&origin.key).unwrap();
+    assert_eq!(fs::read(origin.plain_channel()).unwrap(), plain);
+    assert_eq!(
+        fs::read(origin.dir.join("channels/stable.pointer.json")).unwrap(),
+        pointer
+    );
+}
+
+#[test]
+fn a_restored_origin_is_refused_as_a_replay_unless_it_declares_a_new_origin_epoch() {
+    let fixture = Fixture::new("b7-restore", None);
+    let config = fixture.config(Some(10_000), None, false);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer().unwrap();
+    let a = origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    let b = origin.promote(OTHER, 2, None, a.deployment_set_id.clone(), WHEN_2);
+    origin.promote(NEW_PATH, 1, None, b.deployment_set_id, WHEN_3); // generation 3
+    let env = pointer_env(&fixture, &origin);
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+
+    // The origin's disk is restored from a backup that only reaches generation 1.
+    fs::remove_dir_all(&origin.dir).unwrap();
+    let restored = Origin::new(&fixture);
+    restored.store.enable_pointer().unwrap();
+    restored.promote(OTHER, 2, None, None, "2026-12-18T11:00:00Z");
+    let env = pointer_env(&fixture, &restored);
+    match nixdeploy::receive::run_with(&config, &env) {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(stage, Stage::Manifest);
+            assert!(detail.contains("replay refused"), "{detail}");
+        }
+        other => panic!("a restored origin without a declared recovery must be refused: {other:?}"),
+    }
+
+    // The declared recovery: the operator, who holds the signing key, starts a new origin epoch.
+    restored.store.enable_pointer_with_epoch(Some(2)).unwrap();
+    restored.promote(
+        OTHER,
+        3,
+        None,
+        restored_base(&restored),
+        "2026-12-18T11:05:00Z",
+    );
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert_eq!(fixture.current_path(), OTHER);
+    assert_eq!(result_record(&config)["appliedOriginEpoch"], 2);
+}
+
+fn restored_base(origin: &Origin) -> Option<String> {
+    let bytes = fs::read(origin.plain_channel()).unwrap();
+    let (doc, _) = verify_channel(&bytes, &origin_public(origin)).unwrap();
+    Some(doc.deployment_set_id)
+}
+
+fn origin_public(origin: &Origin) -> String {
+    format!(
+        "{}:{}",
+        origin.key_name,
+        BASE64.encode(origin.key.verifying_key().to_bytes())
+    )
+}
+
+#[test]
+fn the_origin_epoch_never_goes_down_and_ranks_before_the_generation() {
+    let fixture = Fixture::new("b7-epoch", None);
+    let origin = Origin::new(&fixture);
+    origin.store.enable_pointer_with_epoch(Some(3)).unwrap();
+    assert!(
+        origin.store.enable_pointer_with_epoch(Some(2)).is_err(),
+        "lowering is refused"
+    );
+    origin.store.enable_pointer_with_epoch(None).unwrap(); // keeps 3
+    origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    let bytes = fs::read(origin.channel()).unwrap();
+    let (_, identity) = verify_channel(&bytes, &public_key(&fixture)).unwrap();
+    assert_eq!(identity.unwrap().origin_epoch, 3);
 }

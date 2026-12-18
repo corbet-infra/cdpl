@@ -88,18 +88,29 @@ pre-change generations from the boot menu.
 
 ### The pointer, replay and the receiver's result
 
-`promote --pointer` makes the stable channel a signed pointer: `{ generation, deploymentSetId, predecessorDeploymentSetId, release }`,
-the release being the immutable release envelope itself (both signatures verify). The generation rises with every promotion and
-is never reused, so going back is a new generation that names an older set. The receiver keeps the newest generation it accepted
-in `pointer-<plane>.json` and refuses an older one (replay), another set under the same one (fork) and a publication without a
-pointer afterwards (downgrade). The marker is the receiver's memory: delete the file to reset a plane on purpose.
+`promote --pointer` adds a second channel. `channels/stable.json` stays the bare release in every mode (so a receiver that
+predates pointers keeps reading it); `channels/stable.pointer.json` is a signed pointer:
+`{ originEpoch, generation, deploymentSetId, predecessorDeploymentSetId, release }`, the release being the immutable release
+envelope itself (both signatures verify). The generation rises with every promotion and is never reused, so going back is a new
+generation that names an older set. The receiver keeps the newest (epoch, generation) it accepted in `pointer-<plane>.json` and
+refuses an older one (replay), another set under the same one (fork) and a publication without a pointer afterwards (downgrade).
+The marker is the receiver's memory: delete the file to reset a plane on purpose.
+
+An origin that is restored from a backup counts its generations from further back and would be refused as a replay by every
+receiver. The declared recovery is the origin epoch: `promote --pointer --origin-epoch N` (N never goes down; the queue worker's
+`NIXDEPLOY_PUBLISH_ORIGIN_EPOCH`) makes the origin's pointers rank by epoch first. Only the holder of the signing key can do it.
+
+Migration, in this order: (1) release v0.2.0 and roll it out WITH the plain channel only, every receiver listing the plain
+source; (2) when every host's report shows v0.2.0, turn pointer mode on (the plain channel does not change) and add the pointer
+source to the receivers' `manifest.sources`; (3) retire the plain channel only when every host reads pointers. A host that was
+offline for a week still reads the plain channel and upgrades.
 
 What became of each generation is written to `result-<plane>.json` (state directory, world-readable): `applied` (the machine runs
 the target, judged), `superseded` (a newer generation was applied, or the older one was refused as a replay), `blocked` (past a
-point of no return, or waiting for a reimage), `failed`; `appliedGeneration` is the one-read answer, since a newer application
-satisfies every older notification. A hold writes nothing: it decides nothing. This is the receipt of ARRIVAL; the publisher's
-read-back of its own origin proves only publication, and the two are kept apart. A remote publisher reads the same fact from the
-activation report (`report.rs`), which carries the deployment-set id.
+point of no return, or waiting for a reimage), `failed`; `appliedGeneration` with `appliedOriginEpoch` is the one-read answer,
+since a newer application satisfies every older notification. A hold writes nothing: it decides nothing. This is the receipt of
+ARRIVAL; the publisher's read-back of its own origin proves only publication, and the two are kept apart. A remote publisher reads
+the same fact from the activation report (`report.rs`), which carries the deployment-set id.
 
 ### Rollback is conditional
 

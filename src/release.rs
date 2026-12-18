@@ -397,7 +397,13 @@ pub const POINTER_VERSION: u32 = 1;
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PointerDocument {
     pub pointer_version: u32,
-    /// Rises by one with every promotion of this origin; never reused.
+    /// The epoch of the ORIGIN: the generation counter restarts at 1 only with a higher epoch. A
+    /// restored or rebuilt origin (its journal rolled back) declares a new one, and receivers then
+    /// accept its publications although their generations are lower; without a new epoch they are
+    /// refused as replays. Ranks before the generation. Pointers of before epochs existed read as 1.
+    #[serde(default = "first_origin_epoch")]
+    pub origin_epoch: u64,
+    /// Rises by one with every promotion of this origin within its epoch; never reused there.
     pub generation: u64,
     pub deployment_set_id: String,
     /// The deployment set this promotion replaced (`None` for the first).
@@ -405,6 +411,10 @@ pub struct PointerDocument {
     pub predecessor_deployment_set_id: Option<String>,
     pub published_at: String,
     pub release: SignedEnvelope,
+}
+
+fn first_origin_epoch() -> u64 {
+    1
 }
 
 impl PointerDocument {
@@ -418,6 +428,9 @@ impl PointerDocument {
         }
         if self.generation == 0 {
             problems.push("pointer generation must be at least 1".to_string());
+        }
+        if self.origin_epoch == 0 {
+            problems.push("pointer originEpoch must be at least 1".to_string());
         }
         if !looks_like_id(&self.deployment_set_id) {
             problems.push(format!(
@@ -443,10 +456,19 @@ impl PointerDocument {
     }
 }
 
+impl PointerIdentity {
+    /// What orders pointers: the origin epoch, then the generation within it.
+    pub fn order(&self) -> (u64, u64) {
+        (self.origin_epoch, self.generation)
+    }
+}
+
 /// What a receiver learns from a pointer besides the release it names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PointerIdentity {
+    #[serde(default = "first_origin_epoch")]
+    pub origin_epoch: u64,
     pub generation: u64,
     pub deployment_set_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +514,7 @@ fn verify_channel_with_key(
 
 fn pointer_identity(pointer: &PointerDocument) -> PointerIdentity {
     PointerIdentity {
+        origin_epoch: pointer.origin_epoch,
         generation: pointer.generation,
         deployment_set_id: pointer.deployment_set_id.clone(),
         predecessor_deployment_set_id: pointer.predecessor_deployment_set_id.clone(),
@@ -789,9 +812,16 @@ impl ReleaseStore {
         let record_path = self.record_path(generation, &proposed_doc.deployment_set_id);
         write_immutable(&record_path, &record_bytes, 0o644)?;
 
+        // The pointer first, the plain channel second: whoever is woken by the plain channel
+        // changing (the notifier watches it) finds the pointer already there.
+        if let Some(pointer_bytes) = self.pointer_bytes(&record, &release_bytes, key_name, key)? {
+            let pointer_channel = self.pointer_channel_path();
+            write_atomic(&pointer_channel, &pointer_bytes, 0o644)
+                .map_err(|e| PromotionError::Io(pointer_channel.clone(), e))?;
+            sync_dir(pointer_channel.parent().expect("channel has parent"))?;
+        }
         let channel = self.channel_path();
-        let channel_bytes = self.channel_bytes(&record, &release_bytes, key_name, key)?;
-        write_atomic(&channel, &channel_bytes, 0o644)
+        write_atomic(&channel, &release_bytes, 0o644)
             .map_err(|e| PromotionError::Io(channel.clone(), e))?;
         sync_dir(channel.parent().expect("channel has parent"))?;
 
@@ -851,16 +881,23 @@ impl ReleaseStore {
         // journal is the authority on history; `release_digest` already pins the exact
         // release bytes, and `latest_record_with_key` enforces the contiguous chain of
         // previous IDs.
-        let channel = self.channel_path();
         let key_name = signing_key_name(&release_bytes);
-        let expected = self.channel_bytes(&record, &release_bytes, &key_name, key)?;
+        if let Some(expected) = self.pointer_bytes(&record, &release_bytes, &key_name, key)? {
+            let pointer_channel = self.pointer_channel_path();
+            if fs::read(&pointer_channel).ok().as_deref() != Some(expected.as_slice()) {
+                write_atomic(&pointer_channel, &expected, 0o644)
+                    .map_err(|e| PromotionError::Io(pointer_channel.clone(), e))?;
+                sync_dir(pointer_channel.parent().expect("channel has parent"))?;
+            }
+        }
+        let channel = self.channel_path();
         let needs_repair = match fs::read(&channel) {
-            Ok(current) => current != expected,
+            Ok(current) => current != release_bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => return Err(PromotionError::Io(channel.clone(), error.to_string())),
         };
         if needs_repair {
-            write_atomic(&channel, &expected, 0o644)
+            write_atomic(&channel, &release_bytes, 0o644)
                 .map_err(|e| PromotionError::Io(channel.clone(), e))?;
             sync_dir(channel.parent().expect("channel has parent"))?;
         }
@@ -1015,53 +1052,108 @@ impl ReleaseStore {
         self.root.join("channels/stable.json")
     }
 
-    /// The marker that puts this origin in pointer mode.
+    /// The marker that puts this origin in pointer mode; its text carries the origin epoch.
     fn pointer_marker(&self) -> PathBuf {
         self.root.join("pointer-mode")
     }
 
-    /// Whether the stable channel is a signed pointer with a rising generation (see
-    /// [`PointerDocument`]) instead of the bare release. A property of the ORIGIN, not of one
-    /// call, so every writer of the channel (promotion, staged rollout, recovery) agrees.
+    /// The pointer channel, beside the plain one. See [`ReleaseStore::pointer_enabled`].
+    fn pointer_channel_path(&self) -> PathBuf {
+        self.root.join("channels/stable.pointer.json")
+    }
+
+    /// Whether this origin also publishes the signed pointer (`channels/stable.pointer.json`, see
+    /// [`PointerDocument`]). The PLAIN channel (`channels/stable.json`, the bare release) is
+    /// always written and never changes shape: a receiver that predates pointers keeps reading it
+    /// and is not locked out by the origin entering pointer mode. A property of the ORIGIN, not of
+    /// one call, so every writer (promotion, staged rollout, recovery) agrees.
     pub fn pointer_enabled(&self) -> bool {
         self.pointer_marker().exists()
     }
 
-    /// Puts the origin in pointer mode from the next promotion on (and from the next recovery:
-    /// the channel is rewritten as a pointer when the marker says so). Receivers must be able to
-    /// read pointers first: a receiver that predates them refuses the channel. Idempotent.
+    /// The origin epoch (1 unless one was declared); `None` when not in pointer mode.
+    pub fn origin_epoch(&self) -> Option<u64> {
+        let text = fs::read_to_string(self.pointer_marker()).ok()?;
+        Some(
+            text.lines()
+                .find_map(|line| line.strip_prefix("epoch="))
+                .and_then(|n| n.trim().parse::<u64>().ok())
+                .filter(|n| *n >= 1)
+                .unwrap_or(1),
+        )
+    }
+
+    /// Puts the origin in pointer mode from the next promotion on (and from the next recovery),
+    /// keeping its epoch. Idempotent.
     pub fn enable_pointer(&self) -> Result<(), PromotionError> {
+        self.enable_pointer_with_epoch(None)
+    }
+
+    /// Pointer mode with an origin epoch. `None` keeps the current epoch (1 for a new origin); a
+    /// number must not be lower than the current one (the epoch only ever rises: it is how an origin
+    /// that was restored from a backup, and so counts generations from further back, tells receivers
+    /// that this is a deliberate recovery and not a replay). Receivers must understand pointers
+    /// before this is used on an origin they read through the pointer channel.
+    pub fn enable_pointer_with_epoch(&self, epoch: Option<u64>) -> Result<(), PromotionError> {
         self.prepare()?;
         let marker = self.pointer_marker();
-        write_atomic(&marker, b"pointer\n", 0o644)
-            .map_err(|e| PromotionError::Io(marker.clone(), e))?;
+        let current = self.origin_epoch();
+        let epoch = match (epoch, current) {
+            (Some(0), _) => {
+                return Err(PromotionError::Trust(
+                    marker,
+                    "the origin epoch must be at least 1".to_string(),
+                ))
+            }
+            (Some(wanted), Some(current)) if wanted < current => {
+                return Err(PromotionError::Trust(
+                    marker,
+                    format!(
+                        "the origin epoch is {} and never goes down (asked for {})",
+                        current, wanted
+                    ),
+                ))
+            }
+            (Some(wanted), _) => wanted,
+            (None, Some(current)) => current,
+            (None, None) => 1,
+        };
+        write_atomic(
+            &marker,
+            format!("pointer\nepoch={}\n", epoch).as_bytes(),
+            0o644,
+        )
+        .map_err(|e| PromotionError::Io(marker.clone(), e))?;
         sync_dir(self.root.as_path())
     }
 
-    /// The bytes the stable channel holds for the promotion `record`: the immutable release
-    /// itself, or its pointer. Deterministic (Ed25519 signatures are), so recovery rebuilds the
-    /// exact bytes a promotion wrote.
-    fn channel_bytes(
+    /// The bytes of the pointer channel for the promotion `record`, when the origin is in pointer
+    /// mode: the pointer wrapping the immutable release. Deterministic (Ed25519 signatures are), so
+    /// recovery rebuilds the exact bytes a promotion wrote.
+    fn pointer_bytes(
         &self,
         record: &PromotionRecord,
         release_bytes: &[u8],
         key_name: &str,
         key: &SigningKey,
-    ) -> Result<Vec<u8>, PromotionError> {
-        if !self.pointer_enabled() {
-            return Ok(release_bytes.to_vec());
-        }
+    ) -> Result<Option<Vec<u8>>, PromotionError> {
+        let Some(origin_epoch) = self.origin_epoch() else {
+            return Ok(None);
+        };
         let release = SignedEnvelope::parse(release_bytes)
             .map_err(|e| PromotionError::Trust(self.release_path(&record.deployment_set_id), e))?;
         let pointer = PointerDocument {
             pointer_version: POINTER_VERSION,
+            origin_epoch,
             generation: record.generation,
             deployment_set_id: record.deployment_set_id.clone(),
             predecessor_deployment_set_id: record.previous_deployment_set_id.clone(),
             published_at: record.promoted_at.clone(),
             release,
         };
-        Ok(SignedEnvelope::seal(&pointer, key_name, key).canonical_bytes())
+        Ok(Some(
+            SignedEnvelope::seal(&pointer, key_name, key).canonical_bytes(),
+        ))
     }
 
     /// Generation of the newest promotion record, if there is one.

@@ -183,6 +183,7 @@ impl Fleet {
             allow_units: Vec::new(),
             no_return: Vec::new(),
             pointer: false,
+            origin_epoch: None,
             rings,
         }
     }

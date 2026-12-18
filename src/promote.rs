@@ -46,6 +46,10 @@ pub struct PromoteArgs {
     /// predecessor. Sticky (a marker in the origin) and idempotent. Receivers that predate
     /// pointers refuse such a channel: upgrade them first.
     pub pointer: bool,
+    /// `--origin-epoch N` (with `--pointer`): declares the origin's epoch. The epoch only rises.
+    /// An origin restored from a backup counts its generations from further back; receivers refuse
+    /// those as replays unless the operator, who holds the signing key, declares a new epoch.
+    pub origin_epoch: Option<u64>,
     /// Staged rollout. `None` is exactly the all-or-nothing promotion this command has
     /// always been; nothing below changes for a caller that never sets it.
     pub rings: Option<RingArgs>,
@@ -159,7 +163,11 @@ pub fn promote(args: &PromoteArgs, now_unix: u64) -> Result<PromotionResult, Pro
     apply_allow_units(&mut candidates, &args.allow_units)?;
     apply_no_return(&mut candidates, &args.no_return)?;
     if args.pointer {
-        ReleaseStore::new(&args.origin).enable_pointer()?;
+        ReleaseStore::new(&args.origin).enable_pointer_with_epoch(args.origin_epoch)?;
+    } else if args.origin_epoch.is_some() {
+        return Err(PromoteError::Usage(
+            "--origin-epoch needs --pointer".to_string(),
+        ));
     }
 
     let key_text = fs::read_to_string(&args.signing_key_file)
@@ -394,6 +402,7 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
     let mut allow_units: Vec<(String, String, Vec<String>)> = Vec::new();
     let mut no_return: Vec<NoReturnArg> = Vec::new();
     let mut pointer = false;
+    let mut origin_epoch: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -423,6 +432,17 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
                 no_return.push(parse_no_return(&value)?);
             }
             "--pointer" => pointer = true,
+            "--origin-epoch" => {
+                let value = value_of(args, &mut i, flag, inline)?;
+                origin_epoch = Some(value.parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(
+                    || {
+                        PromoteError::Usage(format!(
+                            "--origin-epoch {:?} is not a positive number",
+                            value
+                        ))
+                    },
+                )?);
+            }
             "--rings" => rings_file = Some(PathBuf::from(value_of(args, &mut i, flag, inline)?)),
             "--ring-deadline" => {
                 let value = value_of(args, &mut i, flag, inline)?;
@@ -525,6 +545,7 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
         allow_units,
         no_return,
         pointer,
+        origin_epoch,
         rings,
     })
 }
@@ -582,16 +603,20 @@ nixdeploy promote --targets FILE --origin DIR --expected-base ID|none
                   --signing-key-file FILE --request-id ID --result FILE
                   [--published-at TS] [--host HOST...] [--plane PLANE...]
                   [--allow-units HOST/PLANE=GLOB[,GLOB...]]
-                  [--no-return HOST/PLANE=switch|gate[:NEEDS]] [--pointer]
+                  [--no-return HOST/PLANE=switch|gate[:NEEDS]] [--pointer [--origin-epoch N]]
                   [--rings FILE --reports DIR [--ring-deadline SECONDS]]
 
 Atomically compose and promote a signed schema-v4 deployment set. The targets file is an
 unsigned candidate host map with per-artifact provenance. Every terminal request writes FILE;
 infrastructure errors write no terminal result and are safe to retry.
 
---pointer puts the origin in pointer mode: the stable channel becomes a signed pointer that carries a
-rising generation and the predecessor, so receivers refuse a replay of an older channel. Receivers
-must understand pointers before it is used.
+--pointer puts the origin in pointer mode: besides the plain channel (channels/stable.json, always
+the bare release, so receivers that predate pointers keep reading it) the origin publishes a signed
+pointer (channels/stable.pointer.json) that carries a rising generation and the predecessor, so
+receivers refuse a replay of an older one. Receivers that understand pointers list the pointer
+source; the plain channel is retired only when every host runs a binary that reads pointers.
+--origin-epoch N declares a recovery: an origin restored from a backup counts generations from
+further back and would be refused as a replay; a higher epoch (it never goes down) is accepted.
 
 --no-return declares, inside the signed release, the point of a plane's transition after which the
 predecessor must never run again (a storage-format change: `switch`); the receiver then recovers

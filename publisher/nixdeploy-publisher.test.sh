@@ -37,6 +37,7 @@ case "$command" in
         --result) result=$2; shift 2 ;;
         --request-id) request=$2; shift 2 ;;
         --pointer) shift ;;
+        --origin-epoch) shift 2 ;;
         --targets|--origin|--expected-base|--signing-key-file|--published-at|--host|--plane) shift 2 ;;
         *) echo "unexpected fake nixdeploy argument $1" >&2; exit 92 ;;
       esac
@@ -112,6 +113,12 @@ third=$(write_request sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ( NIXDEPLOY_PUBLISH_POINTER=1; export NIXDEPLOY_PUBLISH_POINTER; run_publisher )
 grep -q -- '--pointer' "$log"
 [ ! -e "$queue/$third.json" ]
+grep -q -- '--origin-epoch' "$log" && { echo "origin epoch passed without NIXDEPLOY_PUBLISH_ORIGIN_EPOCH" >&2; exit 1; }
+fourth=$(write_request sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc \
+  2026-08-12T09:45:00Z '' '')
+( NIXDEPLOY_PUBLISH_POINTER=1; NIXDEPLOY_PUBLISH_ORIGIN_EPOCH=2; export NIXDEPLOY_PUBLISH_POINTER NIXDEPLOY_PUBLISH_ORIGIN_EPOCH; run_publisher )
+grep -q -- '--pointer --origin-epoch 2' "$log"
+[ ! -e "$queue/$fourth.json" ]
 
 # Reusing a content ID for changed request bytes is rejected before promotion.
 bad="$queue/$first.json"

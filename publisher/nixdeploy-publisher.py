@@ -41,6 +41,8 @@ RESULTS_DIR = STATE_DIR / "results"
 # Pointer mode (`nixdeploy promote --pointer`): the stable channel carries a rising generation and the
 # predecessor. Off unless asked for; receivers must understand pointers before it is turned on.
 POINTER = os.environ.get("NIXDEPLOY_PUBLISH_POINTER", "") not in ("", "0")
+# A declared recovery: set after restoring the origin from a backup (see `promote --origin-epoch`).
+ORIGIN_EPOCH = os.environ.get("NIXDEPLOY_PUBLISH_ORIGIN_EPOCH", "")
 WATCH_SECONDS = float(os.environ.get("NIXDEPLOY_PUBLISH_WATCH_SECONDS", "0"))
 WATCH_INTERVAL = float(os.environ.get("NIXDEPLOY_PUBLISH_WATCH_INTERVAL", "2"))
 MAX_DESCRIPTOR_BYTES = 1024 * 1024
@@ -263,6 +265,8 @@ def release_request(descriptor: dict[str, Any]) -> str:
             argv.extend(["--plane", plane])
         if POINTER:
             argv.append("--pointer")
+            if ORIGIN_EPOCH:
+                argv.extend(["--origin-epoch", ORIGIN_EPOCH])
         run_runtime(*argv)
         result = load_terminal_result(descriptor, result_path)
 

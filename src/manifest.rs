@@ -261,11 +261,11 @@ pub struct Target {
 
 impl Target {
     /// How new a publication is, for choosing between sources that all verify: the pointer
-    /// generation first (a pointer-less publication ranks below every pointer), then the time it
+    /// (origin epoch, generation) first (a pointer-less publication ranks below every pointer), then the time it
     /// was made.
-    fn rank(&self) -> (u64, &str) {
+    fn rank(&self) -> ((u64, u64), &str) {
         (
-            self.pointer.as_ref().map_or(0, |p| p.generation),
+            self.pointer.as_ref().map_or((0, 0), |p| p.order()),
             self.published_at.as_deref().unwrap_or(""),
         )
     }

@@ -863,6 +863,7 @@ fn trusted_promote_boundary_writes_a_terminal_result_and_signed_channel() {
             allow_units: Vec::new(),
             no_return: Vec::new(),
             pointer: false,
+            origin_epoch: None,
             rings: None,
         },
         0,
@@ -1034,6 +1035,7 @@ fn promote_writes_allow_units_into_the_named_plane_only_and_refuses_unknown_ones
         allow_units: allow,
         no_return: Vec::new(),
         pointer: false,
+        origin_epoch: None,
         rings: None,
     };
 
