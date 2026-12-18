@@ -3354,10 +3354,27 @@ fn converge_following(
     tx.pointer_generation = target.pointer.as_ref().map(|p| p.generation);
     tx.pointer_epoch = target.pointer.as_ref().map(|p| p.origin_epoch);
     tx.selected_exit_codes = target_shipped.selected_exit_codes.clone();
-    let declared = transition::combine(
+    let mut declared = transition::combine(
         target.transition.as_ref(),
         target_shipped.transition.as_ref(),
     );
+    // `noReturnFrom` is host configuration, so every later closure of the host carries it. It
+    // means "this transition changes the state format"; a switch to a closure of the SAME epoch
+    // as the one running changes none, and keeps the ordinary rollback. (A move to another epoch,
+    // up or the declared way back through `migratesFrom`, crosses.)
+    if let Some(epoch) = declared.state_epoch {
+        let running = resolve_shipped(cfg, env, &current)
+            .map(|shipped| closure_epoch(&shipped))
+            .unwrap_or(0);
+        if epoch == running && declared.no_return_from.is_some() {
+            eprintln!(
+                "nixdeploy: receive: {:?} has the same state epoch ({}) as the running closure: \
+                 no state format changes, the ordinary rollback applies",
+                target.store_path, epoch
+            );
+            declared.no_return_from = None;
+        }
+    }
     tx.no_return_from = declared.no_return_from;
     tx.needs = declared.needs;
     tx.state_epoch = declared.state_epoch;

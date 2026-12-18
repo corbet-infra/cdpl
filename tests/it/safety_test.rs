@@ -2431,3 +2431,61 @@ fn a_restored_older_floor_is_noticed_and_never_lowered() {
     let _ = nixdeploy::receive::run_with(&config, &env);
     assert_eq!(floor_epoch(&config), Some(5));
 }
+
+// ---- delta review: no-return applies to a transition that RAISES the state epoch ----
+
+#[test]
+fn a_later_switch_of_the_same_epoch_keeps_the_ordinary_rollback() {
+    // noReturnFrom is host configuration, so every later closure of the host carries it. A switch
+    // from epoch 2 to another closure of epoch 2 changes no state format: it rolls back as usual.
+    let fixture = Fixture::new("dr-same-epoch", None);
+    let origin = Origin::new(&fixture);
+    origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    let (config, _log, rollbacks) = failing_switch_config(&fixture, 4);
+    set_floor(&config, 2);
+    let env = v4_env(&fixture, &origin);
+    declare(&env, OLD_PATH, Some(storage_closure())); // running: epoch 2
+    declare(&env, NEW_PATH, Some(storage_closure())); // target: epoch 2 too
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        matches!(&outcome, Outcome::Failed { stage, .. } if *stage != Stage::Blocked),
+        "{outcome:?}"
+    );
+    assert!(
+        !lines(&rollbacks).is_empty(),
+        "equal epochs: the ordinary rollback"
+    );
+    assert_eq!(fixture.current_path(), OLD_PATH);
+}
+
+#[test]
+fn a_switch_that_raises_the_epoch_is_still_no_return() {
+    let fixture = Fixture::new("dr-higher-epoch", None);
+    let origin = Origin::new(&fixture);
+    origin.promote(NEW_PATH, 1, None, None, WHEN_1);
+    let (config, _log, rollbacks) = failing_switch_config(&fixture, 4);
+    set_floor(&config, 1);
+    let env = v4_env(&fixture, &origin);
+    declare(
+        &env,
+        OLD_PATH,
+        Some(serde_json::json!({ "noReturnFrom": "switch", "stateEpoch": 1 })),
+    );
+    declare(&env, NEW_PATH, Some(storage_closure())); // epoch 2
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(
+        matches!(
+            &outcome,
+            Outcome::Failed {
+                stage: Stage::Blocked,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(lines(&rollbacks).is_empty());
+}
