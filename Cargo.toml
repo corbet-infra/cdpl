@@ -38,7 +38,7 @@ ed25519-dalek = "2"
 # detached manifest .sig carry -- the same "name:base64" text format `nix-store
 # --generate-binary-cache-key` already produces, so an operator who already manages a
 # binary cache signing key is not asked to learn a second key format.
-base64 = "0.22"
+base64 = "0.23"
 
 # Deployment-set IDs and immutable release/journal byte digests. The digest is identity,
 # not authentication; ed25519 remains the trust boundary.
