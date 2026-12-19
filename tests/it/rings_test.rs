@@ -1639,7 +1639,7 @@ fn a_receiver_without_report_config_sends_nothing_and_old_config_files_still_par
     let config = serde_json::json!({
         "manifest": { "url": "https://releases.example/channels/stable.json", "publicKey": f.public },
         "plane": { "name": "nixos", "backend": "nixos" },
-        "activation": { "activate": "/bin/true", "currentPath": "/bin/true" }
+        "activation": { "activate": "true", "currentPath": "true" }
     });
     let path = f.dir.join("old-config.json");
     fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();

@@ -2751,7 +2751,7 @@ fn a_unit_with_an_old_restart_count_is_judged_by_the_delta_not_the_absolute_numb
 }
 
 fn with_readiness() -> serde_json::Value {
-    serde_json::json!({ "readiness": ["/bin/true"] })
+    serde_json::json!({ "readiness": ["true"] })
 }
 
 #[test]
@@ -2782,7 +2782,7 @@ fn a_recovered_restart_is_a_note_in_the_verdict() {
         &fixture,
         &env,
         &units,
-        serde_json::json!({ "mustReturn": ["worker.service"], "readiness": ["/bin/true"] }),
+        serde_json::json!({ "mustReturn": ["worker.service"], "readiness": ["true"] }),
     );
     scripted_state(
         &fixture,
@@ -2883,7 +2883,7 @@ fn a_unit_with_a_zero_restart_policy_fails_on_its_first_failed_start() {
         &[("activating", "auto-restart", 0)],
         30,
         1,
-        serde_json::json!({ "readiness": ["/bin/true"], "noRestartUnits": ["worker.service"] }),
+        serde_json::json!({ "readiness": ["true"], "noRestartUnits": ["worker.service"] }),
     );
     let detail = failed_gate_detail(&outcome);
     assert!(detail.contains("allows no restart"), "{detail}");
@@ -2896,7 +2896,7 @@ fn a_unit_with_a_zero_restart_policy_fails_on_its_first_failed_start() {
         &[("active", "running", 1)],
         10,
         1,
-        serde_json::json!({ "readiness": ["/bin/true"], "noRestartUnits": ["worker.service"] }),
+        serde_json::json!({ "readiness": ["true"], "noRestartUnits": ["worker.service"] }),
     );
     failed_gate_detail(&outcome);
 }
@@ -2953,7 +2953,7 @@ fn a_unit_that_stays_active_for_the_stable_period_passes() {
 
 fn hangs() -> String {
     // A probe that never answers. `exec` so the shell is the sleep and a kill ends it.
-    sh("exec /bin/sleep 120")
+    sh("exec sleep 120")
 }
 
 #[test]
