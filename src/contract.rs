@@ -52,6 +52,20 @@ pub struct ServiceExpectation {
     pub state: ExpectedState,
 }
 
+/// Whether a judged contract decides the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContractMode {
+    /// A required fact that does not hold fails the gate and rolls the activation back; a probe
+    /// that cannot run makes it unavailable. The only behaviour before `contract.mode` existed.
+    #[default]
+    Enforce,
+    /// The contract is judged and recorded (`contract-<plane>.json`, the notes metric) and never
+    /// decides: what would have failed or been unavailable is written down as a note, and the
+    /// gate passes on the contract. The `healthGate` commands still judge as before.
+    Report,
+}
+
 /// The facts a target declares about its own activation. Absent from a closure's config means
 /// the closure declares no contract and only its `healthGate` commands judge it, as before.
 ///
@@ -61,6 +75,9 @@ pub struct ServiceExpectation {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Contract {
+    /// `enforce` (absent: the default) or `report`: see `ContractMode`.
+    #[serde(default)]
+    pub mode: ContractMode,
     /// Mount points that must be mounted once the activation is over.
     #[serde(default)]
     pub mounts: Vec<String>,
@@ -151,6 +168,32 @@ pub struct Verdict {
 impl Verdict {
     pub fn is_clean(&self) -> bool {
         self.fatal.is_empty() && self.unavailable.is_empty() && self.timed_out.is_none()
+    }
+
+    /// The verdict of a contract in `report` mode: everything that would have failed the gate or
+    /// made it unavailable becomes a note, in the words it was found in, so it is recorded,
+    /// counted by the notes metric and alerted, and nothing in it can decide the gate.
+    pub fn into_report_only(mut self) -> Verdict {
+        const PREFIX: &str = "report-only, not enforced: ";
+        let mut notes = Vec::new();
+        if let Some(wher) = self.timed_out.take() {
+            notes.push(format!(
+                "{PREFIX}the judgement ran out of time while {wher}"
+            ));
+        }
+        notes.extend(
+            self.fatal
+                .drain(..)
+                .map(|fact| format!("{PREFIX}would have failed the gate: {fact}")),
+        );
+        notes.extend(
+            self.unavailable
+                .drain(..)
+                .map(|probe| format!("{PREFIX}probe could not run: {probe}")),
+        );
+        notes.append(&mut self.notes);
+        self.notes = notes;
+        self
     }
 }
 
@@ -811,6 +854,32 @@ mod tests {
 
     fn far() -> std::time::Instant {
         std::time::Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    #[test]
+    fn report_only_turns_every_decisive_finding_into_a_note() {
+        let verdict = Verdict {
+            timed_out: Some("reading a unit".into()),
+            fatal: vec!["a.service must be active and is failed".into()],
+            unavailable: vec!["state command could not run".into()],
+            notes: vec!["b.service failed outside the contract".into()],
+        };
+        let report = verdict.clone().into_report_only();
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(report.notes.len(), 4, "{report:?}");
+        assert!(report.notes.iter().all(|n| n.contains("reading a unit")
+            || n.contains("a.service must be active and is failed")
+            || n.contains("state command could not run")
+            || n == "b.service failed outside the contract"));
+        assert!(report.notes[1].starts_with("report-only, not enforced: would have failed"));
+        // A clean verdict is untouched.
+        let clean = Verdict::default();
+        assert_eq!(clean.clone().into_report_only(), clean);
+    }
+
+    #[test]
+    fn the_mode_defaults_to_enforce() {
+        assert_eq!(Contract::default().mode, ContractMode::Enforce);
     }
 
     #[test]

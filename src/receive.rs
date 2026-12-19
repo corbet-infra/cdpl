@@ -2602,6 +2602,7 @@ fn record_contract_verdict(
 }
 
 /// The whole gate of a target: its health-gate commands, then its contract when it declares one.
+/// With `contract.mode = "report"` the contract only records (see `Verdict::into_report_only`).
 /// A failed required fact fails the gate; a probe that could not run makes it unavailable; the
 /// rest (units that failed outside the contract, deferred units that report their own failure)
 /// is written to the log and to `contract-<plane>.json` and never fails it.
@@ -2643,8 +2644,13 @@ fn run_gate(
             None
         }
     };
-    let verdict =
+    let mut verdict =
         crate::contract::judge(&contract, repair, failed_before, restarts_before, deadline);
+    // Report-only: the verdict is recorded and its violations become notes; nothing of it
+    // reaches the outcome below, so the contract can neither roll back nor fail the run.
+    if contract.mode == crate::contract::ContractMode::Report {
+        verdict = verdict.into_report_only();
+    }
     record_contract_verdict(cfg, env, target, &verdict);
     for note in &verdict.notes {
         eprintln!("nixdeploy: receive: contract: {}", note);
@@ -3055,7 +3061,7 @@ fn complete_pending_switch(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Ou
     if let Some(contract) = &shipped.contract {
         tx.expected_mounts = contract.mounts.clone();
         tx.must_return = contract.must_return.clone();
-        tx.contract = true;
+        tx.contract = contract.mode == crate::contract::ContractMode::Enforce;
         tx.failed_before = crate::contract::failed_units(contract);
         tx.restarts_before = crate::contract::restarts_before(contract);
         tx.restarts_before_boot_id = env.boot_id().ok();
@@ -3418,7 +3424,7 @@ fn converge_following(
     if let Some(contract) = &target_shipped.contract {
         tx.expected_mounts = contract.mounts.clone();
         tx.must_return = contract.must_return.clone();
-        tx.contract = true;
+        tx.contract = contract.mode == crate::contract::ContractMode::Enforce;
         tx.failed_before = crate::contract::failed_units(contract);
         tx.restarts_before = crate::contract::restarts_before(contract);
         tx.restarts_before_boot_id = env.boot_id().ok();
@@ -4067,6 +4073,42 @@ mod tests {
             shipped_gate(&cfg, TARGET, Some(empty.to_string())),
             Ok(vec![])
         );
+    }
+
+    #[test]
+    fn the_contract_mode_parses_and_defaults_to_enforce() {
+        use crate::contract::ContractMode;
+        let cfg = plane_config("nixos", None);
+        let mode_of = |contract: &str| {
+            let shipped = format!(
+                r#"{{ "plane": {{ "name": "nixos", "backend": "nixos" }}, "healthGate": [],
+                     "contract": {} }}"#,
+                contract
+            );
+            judge_shipped(&cfg, TARGET, Some(shipped)).map(|s| s.contract.map(|c| c.mode))
+        };
+        assert_eq!(mode_of("{}"), Ok(Some(ContractMode::Enforce)));
+        assert_eq!(
+            mode_of(r#"{ "mode": "enforce" }"#),
+            Ok(Some(ContractMode::Enforce))
+        );
+        assert_eq!(
+            mode_of(r#"{ "mode": "report" }"#),
+            Ok(Some(ContractMode::Report))
+        );
+        // A mode this binary does not know is refused with the target, never read as enforce or
+        // as report: the target is not activated on a guess about whether it may roll back.
+        let error = mode_of(r#"{ "mode": "advise" }"#).expect_err("unknown mode");
+        assert!(
+            error.contains("does not state its plane and health gate") && error.contains("advise"),
+            "{error}"
+        );
+        // No contract: nothing to judge, as before.
+        let none = r#"{ "plane": { "name": "nixos", "backend": "nixos" }, "healthGate": [] }"#;
+        assert!(judge_shipped(&cfg, TARGET, Some(none.to_string()))
+            .unwrap()
+            .contract
+            .is_none());
     }
 
     #[test]

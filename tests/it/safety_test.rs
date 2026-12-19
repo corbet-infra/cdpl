@@ -962,9 +962,20 @@ fn contract_world(
     fixture: &Fixture,
     env: &crate::pipeline_test::TestEnv,
     units: &Units,
-    mut contract: serde_json::Value,
+    contract: serde_json::Value,
 ) -> (PathBuf, PathBuf) {
-    let (config, _log, rollbacks) = failing_switch_config(fixture, 4);
+    contract_world_exiting(fixture, env, units, contract, 4)
+}
+
+/// `contract_world` with a switch that ends with `exit` (0: it succeeds).
+fn contract_world_exiting(
+    fixture: &Fixture,
+    env: &crate::pipeline_test::TestEnv,
+    units: &Units,
+    mut contract: serde_json::Value,
+    exit: i32,
+) -> (PathBuf, PathBuf) {
+    let (config, _log, rollbacks) = failing_switch_config(fixture, exit);
     patch_config(&config, |doc| {
         doc["activation"]["selectedExitCodes"] = serde_json::json!([4]);
     });
@@ -1036,6 +1047,133 @@ fn a_required_unit_that_is_down_fails_the_gate_and_rolls_back() {
             );
         }
         other => panic!("want a failed gate, got {other:?}"),
+    }
+    assert!(!lines(&rollbacks).is_empty());
+    assert_eq!(fixture.current_path(), OLD_PATH);
+}
+
+// ---- contract.mode: `report` judges and records, `enforce` (the default) decides ----
+
+/// The contract of a machine whose required unit is down after a switch that itself succeeded.
+fn violated_contract(mode: Option<&str>) -> serde_json::Value {
+    let mut contract = serde_json::json!({ "baseline": ["core.service"] });
+    if let Some(mode) = mode {
+        contract["mode"] = mode.into();
+    }
+    contract
+}
+
+#[test]
+fn a_violation_in_report_mode_leaves_the_generation_in_place_and_records_the_note() {
+    let fixture = Fixture::new("ct-report", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "failed");
+    let env = fixture.env(None);
+    let (config, rollbacks) =
+        contract_world_exiting(&fixture, &env, &units, violated_contract(Some("report")), 0);
+    patch_config(&config, |doc| {
+        doc["metrics"] =
+            serde_json::json!({ "textfile": fixture.textfile().display().to_string() });
+    });
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(lines(&rollbacks).is_empty(), "report-only never rolls back");
+    assert_eq!(fixture.current_path(), NEW_PATH);
+    assert_eq!(journal(&config).unwrap().phase, Phase::Completed);
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir(&config).join("contract-nixos.json")).unwrap())
+            .unwrap();
+    let notes = verdict["notes"].to_string();
+    assert!(notes.contains("report-only, not enforced"), "{notes}");
+    assert!(
+        notes.contains("core.service must be active and is failed"),
+        "{notes}"
+    );
+    assert!(verdict["fatal"].as_array().unwrap().is_empty());
+    assert!(verdict["unavailable"].as_array().unwrap().is_empty());
+    assert!(
+        fixture
+            .metrics_text()
+            .contains("nixdeploy_contract_notes 1\n"),
+        "{}",
+        fixture.metrics_text()
+    );
+}
+
+#[test]
+fn a_probe_that_cannot_run_in_report_mode_is_a_note_not_an_unavailable_gate() {
+    let fixture = Fixture::new("ct-report-unavailable", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "active");
+    let env = fixture.env(None);
+    let (config, rollbacks) =
+        contract_world_exiting(&fixture, &env, &units, violated_contract(Some("report")), 0);
+    let mut shipped: serde_json::Value =
+        serde_json::from_str(env.shipped.borrow()[NEW_PATH].as_ref().unwrap()).unwrap();
+    shipped["contract"]["failedCommand"] = "/nonexistent/list-failed".into();
+    env.shipped
+        .borrow_mut()
+        .insert(NEW_PATH.to_string(), Some(shipped.to_string()));
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(lines(&rollbacks).is_empty());
+    let verdict: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir(&config).join("contract-nixos.json")).unwrap())
+            .unwrap();
+    assert!(verdict["unavailable"].as_array().unwrap().is_empty());
+    let notes = verdict["notes"].to_string();
+    assert!(notes.contains("probe could not run"), "{notes}");
+}
+
+#[test]
+fn the_same_violation_in_enforce_mode_fails_the_gate_and_rolls_back_as_before() {
+    // No `mode` at all is enforce: today's behaviour exactly.
+    for (tag, mode) in [("absent", None), ("explicit", Some("enforce"))] {
+        let fixture = Fixture::new(&format!("ct-enforce-{tag}"), None);
+        let units = Units::new(&fixture);
+        units.set("core.service", "failed");
+        let env = fixture.env(None);
+        let (config, rollbacks) =
+            contract_world_exiting(&fixture, &env, &units, violated_contract(mode), 0);
+
+        let outcome = nixdeploy::receive::run_with(&config, &env);
+
+        match &outcome {
+            Outcome::Failed { stage, detail } => {
+                assert_eq!(*stage, Stage::HealthCheckFailed, "{tag}: {detail}");
+                assert!(
+                    detail.contains("core.service must be active and is failed"),
+                    "{tag}: {detail}"
+                );
+            }
+            other => panic!("{tag}: want a failed gate, got {other:?}"),
+        }
+        assert!(!lines(&rollbacks).is_empty(), "{tag}");
+        assert_eq!(fixture.current_path(), OLD_PATH, "{tag}");
+    }
+}
+
+#[test]
+fn report_mode_does_not_let_a_failed_switch_through_on_a_contract_that_judges_nothing() {
+    // `selectedExitCodes` hands a switch that reported failed jobs to the contract. A contract in
+    // report mode decides nothing, so that handover would pass a failed switch unjudged: the
+    // switch's failure is not the contract's, and rolls back as it does without a contract.
+    let fixture = Fixture::new("ct-report-exit", None);
+    let units = Units::new(&fixture);
+    units.set("core.service", "active");
+    let env = fixture.env(None);
+    let (config, rollbacks) =
+        contract_world(&fixture, &env, &units, violated_contract(Some("report")));
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    match &outcome {
+        Outcome::Failed { stage, .. } => assert_eq!(*stage, Stage::Activate, "{outcome:?}"),
+        other => panic!("want the failed switch to fail the run, got {other:?}"),
     }
     assert!(!lines(&rollbacks).is_empty());
     assert_eq!(fixture.current_path(), OLD_PATH);

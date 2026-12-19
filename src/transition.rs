@@ -136,7 +136,8 @@ pub struct Journal {
     /// running generation's, so the switch that first introduces a contract is judged by it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_exit_codes: Vec<i32>,
-    /// Whether the target declares a contract (`contract.rs`).
+    /// Whether the target declares an ENFORCED contract (`contract.rs`): a contract in `report`
+    /// mode judges nothing, so it does not let a switch that reported failed jobs proceed.
     #[serde(default)]
     pub contract: bool,
     /// Whether the machine has been judged at least once (the switch ended with the target
