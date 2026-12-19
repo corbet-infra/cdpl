@@ -554,6 +554,21 @@ fn judge_units(
         .map(|(unit, want)| (unit.clone(), *want, ask(unit)))
         .collect();
 
+    // No baseline (a resumed transition after a reboot, a target that was already active): the
+    // counters the gate sees at its first look are the baseline, so only restarts from here on
+    // count. What happened before the first look is unknown and is not guessed.
+    let first_look: std::collections::BTreeMap<String, u64> = states
+        .iter()
+        .filter_map(|(unit, _, state)| {
+            state
+                .as_ref()
+                .ok()
+                .and_then(|s| s.restarts)
+                .map(|n| (unit.clone(), n))
+        })
+        .collect();
+    let before = before.or(Some(&first_look));
+
     // Still to wait for: coming up, or within its allowance and waiting out a restart.
     let waiting = |unit: &str, want: &ExpectedState, state: &Result<UnitState, String>| {
         *want == ExpectedState::Active
@@ -797,6 +812,64 @@ mod tests {
         let verdict = judge(&contract, None, FailedBefore::NotApplicable, None, far());
         assert!(verdict.fatal.is_empty());
         assert_eq!(verdict.unavailable.len(), 1);
+    }
+
+    /// A state command that always prints the same `systemctl show` answer.
+    fn steady_state_command(tag: &str, restarts: u64) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "nixdeploy-contract-test-{}-{}.sh",
+            tag,
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nprintf 'ActiveState=active\\nSubState=running\\nNRestarts={restarts}\\n'\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    fn writer_contract(command: String) -> Contract {
+        Contract {
+            must_return: vec!["worker.service".to_string()],
+            state_command: Some(command),
+            settle_seconds: 1,
+            ..Contract::default()
+        }
+    }
+
+    #[test]
+    fn without_a_baseline_the_gate_counts_restarts_from_its_own_first_look() {
+        // after a reboot the counters of the new boot say nothing about the activation: a unit
+        // that shows one restart at the first look is not judged by it
+        let contract = writer_contract(steady_state_command("nobase", 1));
+        let verdict = judge(&contract, None, FailedBefore::NotApplicable, None, far());
+        assert!(verdict.fatal.is_empty(), "{:?}", verdict.fatal);
+        assert!(verdict.notes.is_empty(), "{:?}", verdict.notes);
+    }
+
+    #[test]
+    fn with_a_baseline_the_same_counter_is_a_recovered_restart() {
+        let contract = writer_contract(steady_state_command("withbase", 1));
+        let mut before = std::collections::BTreeMap::new();
+        before.insert("worker.service".to_string(), 0);
+        let verdict = judge(
+            &contract,
+            None,
+            FailedBefore::NotApplicable,
+            Some(&before),
+            far(),
+        );
+        assert_eq!(verdict.fatal.len(), 1, "{:?}", verdict.fatal);
+        assert!(
+            verdict.fatal[0].contains("recovered after 1 failed start"),
+            "{:?}",
+            verdict.fatal
+        );
     }
 
     #[test]

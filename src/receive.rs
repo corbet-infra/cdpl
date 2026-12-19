@@ -2534,6 +2534,24 @@ fn contract_notes_of_this_run(cfg: &ReceiverConfig, measured: &Measured) -> u32 
         })
 }
 
+/// The restart counters the gate measures against: those read before the switch, when this is
+/// still the boot they were read in. After a reboot (a resumed transition) they say nothing about
+/// this boot, so there is no baseline and the gate counts from its own first look.
+fn restart_baseline<'a>(
+    env: &dyn Env,
+    tx: &'a Journal,
+) -> Option<&'a std::collections::BTreeMap<String, u64>> {
+    let same_boot = matches!(
+        (tx.restarts_before_boot_id.as_deref(), env.boot_id().ok().as_deref()),
+        (Some(then), Some(now)) if then == now
+    );
+    if same_boot {
+        tx.restarts_before.as_ref()
+    } else {
+        None
+    }
+}
+
 fn failed_before_of(tx: &Journal) -> crate::contract::FailedBefore<'_> {
     match tx.failed_before.as_deref() {
         Some(snapshot) => crate::contract::FailedBefore::Snapshot(snapshot),
@@ -2857,7 +2875,7 @@ fn finish_transition(
         &target,
         GateStage::AfterActivation,
         failed_before_of(tx),
-        tx.restarts_before.as_ref(),
+        restart_baseline(env, tx),
     ) {
         activate::HealthGateOutcome::Passed => {
             close_transition(cfg, env, tx, Phase::Completed);
@@ -3040,6 +3058,7 @@ fn complete_pending_switch(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Ou
         tx.contract = true;
         tx.failed_before = crate::contract::failed_units(contract);
         tx.restarts_before = crate::contract::restarts_before(contract);
+        tx.restarts_before_boot_id = env.boot_id().ok();
     }
     tx.selected_exit_codes = shipped.selected_exit_codes.clone();
     match attempt_activation(cfg, env, &mut tx) {
@@ -3402,6 +3421,7 @@ fn converge_following(
         tx.contract = true;
         tx.failed_before = crate::contract::failed_units(contract);
         tx.restarts_before = crate::contract::restarts_before(contract);
+        tx.restarts_before_boot_id = env.boot_id().ok();
     }
     tx.pointer_generation = target.pointer.as_ref().map(|p| p.generation);
     tx.pointer_epoch = target.pointer.as_ref().map(|p| p.origin_epoch);
@@ -3480,7 +3500,7 @@ fn converge_following(
         &target.store_path,
         GateStage::AfterActivation,
         failed_before_of(&tx),
-        tx.restarts_before.as_ref(),
+        restart_baseline(env, &tx),
     ) {
         activate::HealthGateOutcome::Passed => {
             close_transition(cfg, env, &mut tx, Phase::Completed);

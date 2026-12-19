@@ -123,6 +123,11 @@ pub struct Journal {
     /// transition was decided: the gate counts restarts as a delta from them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restarts_before: Option<std::collections::BTreeMap<String, u64>>,
+    /// The machine's boot identity when `restarts_before` was read. After a reboot the counters
+    /// of the new boot are not comparable with it, and the gate measures restarts from its own
+    /// first look instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarts_before_boot_id: Option<String>,
     /// The state epoch the target declares (`transition.stateEpoch` of its own shipped config):
     /// raised into the plane's floor when the transition crosses its point of no return.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +190,7 @@ impl Journal {
             no_return_from: None,
             failed_before: None,
             restarts_before: None,
+            restarts_before_boot_id: None,
             selected_exit_codes: Vec::new(),
             state_epoch: None,
             contract: false,
