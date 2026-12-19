@@ -119,6 +119,10 @@ pub struct Journal {
     /// already failing. `None`: no contract, no command, or the command could not be asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_before: Option<Vec<String>>,
+    /// The restart counters of the units the contract expects to run, as they were when the
+    /// transition was decided: the gate counts restarts as a delta from them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarts_before: Option<std::collections::BTreeMap<String, u64>>,
     /// The state epoch the target declares (`transition.stateEpoch` of its own shipped config):
     /// raised into the plane's floor when the transition crosses its point of no return.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +184,7 @@ impl Journal {
             attempts: 0,
             no_return_from: None,
             failed_before: None,
+            restarts_before: None,
             selected_exit_codes: Vec::new(),
             state_epoch: None,
             contract: false,

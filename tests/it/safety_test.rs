@@ -2607,16 +2607,31 @@ fn crash_loop_world(
     settle: u64,
     stable: u64,
 ) -> (Outcome, Vec<String>) {
+    crash_loop_world_with(tag, 0, script, settle, stable, serde_json::json!({}))
+}
+
+/// `before`: the restart counter the unit has when the transition is decided (the first answer
+/// of the scripted state command is the baseline snapshot; the gate's own samples follow).
+/// `extra`: more contract keys (`readiness`, `noRestartUnits`, `allowedRestarts`).
+fn crash_loop_world_with(
+    tag: &str,
+    before: u32,
+    script: &[(&str, &str, u32)],
+    settle: u64,
+    stable: u64,
+    extra: serde_json::Value,
+) -> (Outcome, Vec<String>) {
     let fixture = Fixture::new(tag, None);
     let units = Units::new(&fixture);
     let env = fixture.env(None);
-    let (config, rollbacks) = contract_world(
-        &fixture,
-        &env,
-        &units,
-        serde_json::json!({ "mustReturn": ["worker.service"] }),
-    );
-    scripted_state(&fixture, &env, script, settle, stable);
+    let mut contract = serde_json::json!({ "mustReturn": ["worker.service"] });
+    for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+        contract[key] = value;
+    }
+    let (config, rollbacks) = contract_world(&fixture, &env, &units, contract);
+    let mut full = vec![("active", "running", before)];
+    full.extend_from_slice(script);
+    scripted_state(&fixture, &env, &full, settle, stable);
     let outcome = nixdeploy::receive::run_with(&config, &env);
     (outcome, lines(&rollbacks))
 }
@@ -2709,26 +2724,7 @@ fn a_rising_restart_counter_during_the_stable_period_fails_the_gate() {
 }
 
 #[test]
-fn a_must_return_unit_that_has_restarted_since_the_switch_started_it_fails_the_gate() {
-    // The switch's own start resets the counter, so a must-return unit that is `active` with
-    // NRestarts > 0 has failed and been restarted since: it may have crashed between the switch
-    // and the gate, or run longer than the stable period before crashing.
-    let (outcome, rollbacks) = crash_loop_world(
-        "dr-must-return-restarted",
-        &[("active", "running", 2)],
-        10,
-        0,
-    );
-    let detail = failed_gate_detail(&outcome);
-    assert!(
-        detail.contains("worker.service") && detail.contains("restarted 2 time(s)"),
-        "{detail}"
-    );
-    assert!(!rollbacks.is_empty());
-}
-
-#[test]
-fn a_baseline_unit_with_an_old_restart_count_is_not_judged_by_it() {
+fn a_unit_with_an_old_restart_count_is_judged_by_the_delta_not_the_absolute_number() {
     // A baseline unit was not necessarily started by the switch: its counter may predate it.
     let fixture = Fixture::new("dr-baseline-restarted", None);
     let units = Units::new(&fixture);
@@ -2739,12 +2735,180 @@ fn a_baseline_unit_with_an_old_restart_count_is_not_judged_by_it() {
         &units,
         serde_json::json!({ "baseline": ["worker.service"] }),
     );
-    scripted_state(&fixture, &env, &[("active", "running", 2)], 10, 0);
+    // 2 restarts before the switch and still 2 at the gate: no restart since the activation
+    scripted_state(
+        &fixture,
+        &env,
+        &[("active", "running", 2), ("active", "running", 2)],
+        10,
+        0,
+    );
 
     let outcome = nixdeploy::receive::run_with(&config, &env);
 
     assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
     assert!(lines(&rollbacks).is_empty());
+}
+
+fn with_readiness() -> serde_json::Value {
+    serde_json::json!({ "readiness": ["/bin/true"] })
+}
+
+#[test]
+fn one_failed_start_and_a_successful_restart_is_allowed_and_recorded() {
+    let (outcome, rollbacks) = crash_loop_world_with(
+        "dr-one-recovered",
+        0,
+        &[
+            // the first failure, waiting out the restart delay (the counter moves with the restart)
+            ("activating", "auto-restart", 0),
+            ("activating", "start", 1),
+            ("active", "running", 1),
+        ],
+        10,
+        1,
+        with_readiness(),
+    );
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(rollbacks.is_empty());
+}
+
+#[test]
+fn a_recovered_restart_is_a_note_in_the_verdict() {
+    let fixture = Fixture::new("dr-recovered-note", None);
+    let units = Units::new(&fixture);
+    let env = fixture.env(None);
+    let (config, _rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "mustReturn": ["worker.service"], "readiness": ["/bin/true"] }),
+    );
+    scripted_state(
+        &fixture,
+        &env,
+        &[
+            ("active", "running", 0),
+            ("activating", "auto-restart", 0),
+            ("active", "running", 1),
+        ],
+        10,
+        1,
+    );
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    let verdict = fs::read_to_string(state_dir(&config).join("contract-nixos.json")).unwrap();
+    assert!(
+        verdict.contains("worker.service recovered after 1 failed start"),
+        "{verdict}"
+    );
+}
+
+#[test]
+fn a_recovered_restart_without_a_readiness_check_or_stable_period_is_fatal() {
+    let script = [("activating", "auto-restart", 0), ("active", "running", 1)];
+    let (outcome, _) =
+        crash_loop_world_with("dr-no-readiness", 0, &script, 10, 1, serde_json::json!({}));
+    let detail = failed_gate_detail(&outcome);
+    assert!(detail.contains("readiness command"), "{detail}");
+    let (outcome, _) = crash_loop_world_with("dr-no-stable", 0, &script, 10, 0, with_readiness());
+    let detail = failed_gate_detail(&outcome);
+    assert!(detail.contains("stableSeconds"), "{detail}");
+}
+
+#[test]
+fn a_second_failure_is_fatal_at_once() {
+    let started = std::time::Instant::now();
+    let (outcome, rollbacks) = crash_loop_world_with(
+        "dr-second-failure",
+        0,
+        &[("activating", "auto-restart", 1)],
+        30,
+        1,
+        with_readiness(),
+    );
+    let detail = failed_gate_detail(&outcome);
+    assert!(detail.contains("2 failed start(s)"), "{detail}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "a unit past its allowance is not waited for"
+    );
+    assert!(!rollbacks.is_empty());
+}
+
+#[test]
+fn a_unit_that_keeps_restarting_is_fatal_even_when_it_is_active_for_a_moment() {
+    // active at the gate with two restarts since the activation: past the allowance of one
+    let (outcome, _) = crash_loop_world_with(
+        "dr-keeps-restarting",
+        0,
+        &[("active", "running", 2)],
+        10,
+        1,
+        with_readiness(),
+    );
+    let detail = failed_gate_detail(&outcome);
+    assert!(
+        detail.contains("worker.service") && detail.contains("2 failed start(s)"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn a_unit_with_a_zero_restart_policy_fails_on_its_first_failed_start() {
+    let (outcome, rollbacks) = crash_loop_world_with(
+        "dr-zero-restart",
+        0,
+        &[("activating", "auto-restart", 0)],
+        30,
+        1,
+        serde_json::json!({ "readiness": ["/bin/true"], "noRestartUnits": ["worker.service"] }),
+    );
+    let detail = failed_gate_detail(&outcome);
+    assert!(detail.contains("allows no restart"), "{detail}");
+    assert!(!rollbacks.is_empty());
+    // the same recovery is fine for a unit without that policy (see the test above), and a
+    // zero-restart unit that is already past a restart fails when it is merely active
+    let (outcome, _) = crash_loop_world_with(
+        "dr-zero-restart-active",
+        0,
+        &[("active", "running", 1)],
+        10,
+        1,
+        serde_json::json!({ "readiness": ["/bin/true"], "noRestartUnits": ["worker.service"] }),
+    );
+    failed_gate_detail(&outcome);
+}
+
+#[test]
+fn the_readiness_window_expiring_while_the_unit_waits_out_its_restart_is_fatal() {
+    let started = std::time::Instant::now();
+    let (outcome, _) = crash_loop_world_with(
+        "dr-window-expiry",
+        0,
+        &[("activating", "auto-restart", 0)],
+        2,
+        1,
+        with_readiness(),
+    );
+    let detail = failed_gate_detail(&outcome);
+    assert!(detail.contains("readiness window of 2 s"), "{detail}");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn a_counter_the_switch_reset_is_counted_from_zero() {
+    // 5 restarts long ago; the switch's own start reset the counter; no restart since
+    let (outcome, rollbacks) = crash_loop_world_with(
+        "dr-reset-counter",
+        5,
+        &[("active", "running", 0), ("active", "running", 0)],
+        10,
+        1,
+        serde_json::json!({}),
+    );
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(rollbacks.is_empty());
 }
 
 #[test]

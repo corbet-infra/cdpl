@@ -2587,6 +2587,7 @@ fn record_contract_verdict(
 /// A failed required fact fails the gate; a probe that could not run makes it unavailable; the
 /// rest (units that failed outside the contract, deferred units that report their own failure)
 /// is written to the log and to `contract-<plane>.json` and never fails it.
+#[allow(clippy::too_many_arguments)]
 fn run_gate(
     cfg: &ReceiverConfig,
     env: &dyn Env,
@@ -2595,6 +2596,7 @@ fn run_gate(
     target: &str,
     stage: GateStage,
     failed_before: crate::contract::FailedBefore<'_>,
+    restarts_before: Option<&std::collections::BTreeMap<String, u64>>,
 ) -> activate::HealthGateOutcome {
     // ONE deadline for the whole gate (its commands and the contract): without it a hung probe
     // holds this run, and its lock, forever.
@@ -2623,7 +2625,8 @@ fn run_gate(
             None
         }
     };
-    let verdict = crate::contract::judge(&contract, repair, failed_before, deadline);
+    let verdict =
+        crate::contract::judge(&contract, repair, failed_before, restarts_before, deadline);
     record_contract_verdict(cfg, env, target, &verdict);
     for note in &verdict.notes {
         eprintln!("nixdeploy: receive: contract: {}", note);
@@ -2854,6 +2857,7 @@ fn finish_transition(
         &target,
         GateStage::AfterActivation,
         failed_before_of(tx),
+        tx.restarts_before.as_ref(),
     ) {
         activate::HealthGateOutcome::Passed => {
             close_transition(cfg, env, tx, Phase::Completed);
@@ -3035,6 +3039,7 @@ fn complete_pending_switch(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Ou
         tx.must_return = contract.must_return.clone();
         tx.contract = true;
         tx.failed_before = crate::contract::failed_units(contract);
+        tx.restarts_before = crate::contract::restarts_before(contract);
     }
     tx.selected_exit_codes = shipped.selected_exit_codes.clone();
     match attempt_activation(cfg, env, &mut tx) {
@@ -3232,6 +3237,7 @@ fn converge_following(
             &current,
             GateStage::AlreadyActive,
             crate::contract::FailedBefore::NotApplicable,
+            None,
         ) {
             activate::HealthGateOutcome::Passed => {}
             activate::HealthGateOutcome::Unavailable { command, detail } => {
@@ -3395,6 +3401,7 @@ fn converge_following(
         tx.must_return = contract.must_return.clone();
         tx.contract = true;
         tx.failed_before = crate::contract::failed_units(contract);
+        tx.restarts_before = crate::contract::restarts_before(contract);
     }
     tx.pointer_generation = target.pointer.as_ref().map(|p| p.generation);
     tx.pointer_epoch = target.pointer.as_ref().map(|p| p.origin_epoch);
@@ -3473,6 +3480,7 @@ fn converge_following(
         &target.store_path,
         GateStage::AfterActivation,
         failed_before_of(&tx),
+        tx.restarts_before.as_ref(),
     ) {
         activate::HealthGateOutcome::Passed => {
             close_transition(cfg, env, &mut tx, Phase::Completed);

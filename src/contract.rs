@@ -97,8 +97,9 @@ pub struct Contract {
     /// ones outside the contract are reported.
     #[serde(default)]
     pub failed_command: Option<String>,
-    /// How long, at most, a unit that is still `activating` (a slow start, an auto-restart
-    /// waiting out its delay) is given to become active before it is judged. One bound for the
+    /// The readiness window: how long, at most, a unit that is still `activating` (a slow start,
+    /// or the one allowed restart waiting out its delay) is given to become active before it is
+    /// judged. One bound for the
     /// whole judgement, not per unit. 0 judges at once. A good change must not be rolled back
     /// because a unit needs fifteen more seconds.
     #[serde(default = "default_settle_seconds")]
@@ -111,6 +112,20 @@ pub struct Contract {
     /// default of a config that does not say) judges at the first sample.
     #[serde(default)]
     pub stable_seconds: u64,
+    /// How many failed starts, each followed by a restart, a unit that must run may show before
+    /// it is fatal. Counted as a DELTA from the activation: the restart counter is read before
+    /// the switch and again at the gate, never judged as an absolute number. A unit within the
+    /// allowance is given the readiness window (`settleSeconds`) to come back, must then stay
+    /// up for the stable period and pass the contract's `readiness` commands, and is reported
+    /// in the verdict's notes (the recovery is recorded and alerted, never silent). Absent: 1.
+    /// A recovered restart is only accepted when `stableSeconds` and `readiness` are declared
+    /// (they are what proves the recovery); without them it is fatal.
+    #[serde(default)]
+    pub allowed_restarts: Option<u32>,
+    /// Units that must run and allow NO restart at all: a critical writer fails the gate on
+    /// its first failed start, whatever `allowedRestarts` says.
+    #[serde(default)]
+    pub no_restart_units: Vec<String>,
     /// Where the mounts are read from. Defaults to `/proc/self/mountinfo`; a test points it at a
     /// file.
     #[serde(default)]
@@ -175,6 +190,37 @@ fn unit_names(listing: &str) -> Vec<String> {
         .collect()
 }
 
+/// The restart counters of the units the contract expects to run, as they are now (taken
+/// BEFORE a switch): the baseline the gate measures restarts against. `None`: no state command.
+/// A unit whose counter cannot be read (a bare state word, an error) is simply absent: its
+/// restarts are then measured from zero, which is what the switch's own start leaves it at.
+pub fn restarts_before(contract: &Contract) -> Option<std::collections::BTreeMap<String, u64>> {
+    let command = contract.state_command.as_deref()?;
+    let bound = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut units: Vec<&str> = contract
+        .must_return
+        .iter()
+        .chain(&contract.baseline)
+        .map(String::as_str)
+        .collect();
+    units.extend(
+        contract
+            .services
+            .iter()
+            .filter(|service| service.state == ExpectedState::Active)
+            .map(|service| service.unit.as_str()),
+    );
+    let mut counters = std::collections::BTreeMap::new();
+    for unit in units {
+        if let Ok(state) = ask_until(command, unit, bound) {
+            if let Some(restarts) = state.restarts {
+                counters.insert(unit.to_string(), restarts);
+            }
+        }
+    }
+    Some(counters)
+}
+
 /// What is known of the failed units from before the activation.
 #[derive(Debug, Clone, Copy)]
 pub enum FailedBefore<'a> {
@@ -199,6 +245,7 @@ pub fn judge(
     contract: &Contract,
     repair: Option<Result<(), String>>,
     failed_before: FailedBefore<'_>,
+    restarts_before: Option<&std::collections::BTreeMap<String, u64>>,
     deadline: std::time::Instant,
 ) -> Verdict {
     let mut verdict = Verdict::default();
@@ -240,7 +287,14 @@ pub fn judge(
                 "the contract names units but declares no stateCommand to ask their state"
                     .to_string(),
             ),
-            Some(command) => judge_units(contract, command, &expected, deadline, &mut verdict),
+            Some(command) => judge_units(
+                contract,
+                command,
+                &expected,
+                restarts_before,
+                deadline,
+                &mut verdict,
+            ),
         }
     }
 
@@ -443,14 +497,50 @@ fn ask_until(command: &str, unit: &str, deadline: std::time::Instant) -> Result<
         .map(|text| UnitState::parse(&text))
 }
 
-/// Judges the state of every unit the contract names: wait (bounded) for units that are still
-/// coming up, then require every unit that must run to STAY running, without restarting, for the
-/// stable period; a unit in `auto-restart` (or `auto-restart-queued`) or whose restart counter
-/// rises is crash-looping and fails, however briefly it looked active.
+/// Restarts of `unit` since the activation: the counter now against the counter before the
+/// switch. A counter below its baseline was reset by the switch's own start, so it counts from
+/// zero. Without a counter (a bare state word) nothing is known and none are counted.
+fn restart_delta(
+    unit: &str,
+    state: &UnitState,
+    before: Option<&std::collections::BTreeMap<String, u64>>,
+) -> u64 {
+    let Some(now) = state.restarts else { return 0 };
+    match before.and_then(|b| b.get(unit)) {
+        Some(then) if now >= *then => now - then,
+        _ => now,
+    }
+}
+
+/// Failed starts a unit has shown: restarts since the activation, plus the failure it is
+/// waiting out right now (`auto-restart` counts the restart that has not happened yet).
+fn failures_of(
+    unit: &str,
+    state: &UnitState,
+    before: Option<&std::collections::BTreeMap<String, u64>>,
+) -> u64 {
+    restart_delta(unit, state, before) + u64::from(state.crash_looping())
+}
+
+fn allowance(contract: &Contract, unit: &str) -> u64 {
+    if contract.no_restart_units.iter().any(|u| u == unit) {
+        0
+    } else {
+        u64::from(contract.allowed_restarts.unwrap_or(1))
+    }
+}
+
+/// Judges the state of every unit the contract names. A unit that is still coming up, or is
+/// waiting out the restart of ONE failed start (within `allowedRestarts`), gets the readiness
+/// window. Then every unit that must run has to STAY running, without a further restart, for the
+/// stable period. A unit past its allowance (a second failure, a zero-restart unit's first), one
+/// that keeps restarting, one that is not up when the window ends and one that restarts during
+/// the stable period is fatal; an allowed recovery is a note.
 fn judge_units(
     contract: &Contract,
     command: &str,
     expected: &[(String, ExpectedState)],
+    before: Option<&std::collections::BTreeMap<String, u64>>,
     deadline: std::time::Instant,
     verdict: &mut Verdict,
 ) {
@@ -464,31 +554,42 @@ fn judge_units(
         .map(|(unit, want)| (unit.clone(), *want, ask(unit)))
         .collect();
 
-    // Phase 1, settle: units that are still starting get a bounded wait. One deadline for all.
+    // Still to wait for: coming up, or within its allowance and waiting out a restart.
+    let waiting = |unit: &str, want: &ExpectedState, state: &Result<UnitState, String>| {
+        *want == ExpectedState::Active
+            && matches!(state, Ok(s) if s.coming_up()
+                || (s.crash_looping() && failures_of(unit, s, before) <= allowance(contract, unit)))
+    };
+
+    // Phase 1, the readiness window: one bound for all units.
     let settle_until =
         (Instant::now() + Duration::from_secs(contract.settle_seconds)).min(deadline);
     while Instant::now() < settle_until
-        && states.iter().any(|(_, want, state)| {
-            *want == ExpectedState::Active && matches!(state, Ok(s) if s.coming_up())
-        })
+        && states
+            .iter()
+            .any(|(unit, want, state)| waiting(unit, want, state))
     {
         std::thread::sleep(SETTLE_POLL);
         for (unit, want, state) in &mut states {
-            if *want == ExpectedState::Active && matches!(state, Ok(s) if s.coming_up()) {
+            if waiting(unit, want, state) {
                 *state = ask(unit);
             }
         }
     }
 
-    // Phase 2, stable: every unit that must run and runs now must keep running, unrestarted.
+    // Phase 2, stable: every unit that must run and runs now must keep running, with no further
+    // restart, for the stable period.
     let mut unstable: Vec<(String, String)> = Vec::new();
     if contract.stable_seconds > 0 {
-        let baseline: Vec<(String, Option<u64>)> = states
+        let baseline: Vec<(String, u64)> = states
             .iter()
             .filter(|(_, want, state)| {
                 *want == ExpectedState::Active && matches!(state, Ok(s) if s.running())
             })
-            .map(|(unit, _, state)| (unit.clone(), state.as_ref().ok().and_then(|s| s.restarts)))
+            .map(|(unit, _, state)| {
+                let at_first = state.as_ref().map_or(0, |s| restart_delta(unit, s, before));
+                (unit.clone(), at_first)
+            })
             .collect();
         let stable_until =
             (Instant::now() + Duration::from_secs(contract.stable_seconds)).min(deadline);
@@ -508,13 +609,14 @@ fn judge_units(
                                     now.active
                                 ),
                             ));
-                        } else if let (Some(then), Some(now)) = (restarts_at_first, now.restarts) {
-                            if now > *then {
+                        } else {
+                            let delta = restart_delta(unit, &now, before);
+                            if delta > *restarts_at_first {
                                 unstable.push((
                                     unit.clone(),
                                     format!(
                                         "it restarted {} time(s) during the stable period",
-                                        now - then
+                                        delta - restarts_at_first
                                     ),
                                 ));
                             }
@@ -541,38 +643,68 @@ fn judge_units(
             Err(e) => verdict
                 .unavailable
                 .push(format!("the state of {} could not be read: {}", unit, e)),
-            Ok(state) => {
-                if *want == ExpectedState::Active && state.crash_looping() {
-                    verdict.fatal.push(format!(
-                        "{} must be active and is restarting after a failure (auto-restart): it is crash-looping",
-                        unit
-                    ));
-                } else {
-                    judge_state(verdict, unit, &state.active, *want);
-                    // A start by the switch resets the restart counter, so a must-return unit
-                    // that is up but has restarted since has failed after the switch started
-                    // it: it crashed between the switch and this gate, or ran longer than the
-                    // stable period before crashing. Not asked of other units: a baseline
-                    // unit may not have been started by the switch, and its counter may
-                    // predate it.
-                    if *want == ExpectedState::Active && state.running() {
-                        if let Some(restarts) = state.restarts.filter(|n| *n > 0) {
-                            if contract.must_return.iter().any(|u| u == unit) {
-                                verdict.fatal.push(format!(
-                                    "{} must be active and has restarted {} time(s) since the switch started it: it is crash-looping",
-                                    unit, restarts
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
+            Ok(state) => judge_one(contract, before, verdict, unit, *want, state),
         }
         if let Some((_, why)) = unstable.iter().find(|(u, _)| u == unit) {
             verdict.fatal.push(format!(
                 "{} must stay active and {}: it is crash-looping",
                 unit, why
             ));
+        }
+    }
+}
+
+/// The verdict on one unit once the readiness window and the stable period are over.
+fn judge_one(
+    contract: &Contract,
+    before: Option<&std::collections::BTreeMap<String, u64>>,
+    verdict: &mut Verdict,
+    unit: &str,
+    want: ExpectedState,
+    state: &UnitState,
+) {
+    if want != ExpectedState::Active {
+        judge_state(verdict, unit, &state.active, want);
+        return;
+    }
+    let failures = failures_of(unit, state, before);
+    let allowed = allowance(contract, unit);
+    if failures > allowed {
+        let policy = if allowed == 0 {
+            "its policy allows no restart".to_string()
+        } else {
+            format!("{} failed start(s) are allowed", allowed)
+        };
+        let how = if state.crash_looping() {
+            "is restarting after a failure (auto-restart)"
+        } else {
+            "has restarted since the activation"
+        };
+        verdict.fatal.push(format!(
+            "{} must be active and {} ({} failed start(s) in all; {}): it is crash-looping",
+            unit, how, failures, policy
+        ));
+    } else if state.crash_looping() {
+        verdict.fatal.push(format!(
+            "{} must be active and is still waiting out a restart when the readiness window of {} s ended",
+            unit, contract.settle_seconds
+        ));
+    } else {
+        judge_state(verdict, unit, &state.active, want);
+        if state.running() && failures > 0 {
+            if contract.stable_seconds == 0 || contract.readiness.is_empty() {
+                verdict.fatal.push(format!(
+                    "{} must be active and recovered after {} failed start(s), but the contract declares no {} to prove the recovery",
+                    unit,
+                    failures,
+                    if contract.stable_seconds == 0 { "stableSeconds" } else { "readiness command" }
+                ));
+            } else {
+                verdict.notes.push(format!(
+                    "{} recovered after {} failed start(s) within the readiness window and stayed up for {} s: recorded, not silent",
+                    unit, failures, contract.stable_seconds
+                ));
+            }
         }
     }
 }
@@ -662,7 +794,7 @@ mod tests {
             baseline: vec!["sshd.service".to_string()],
             ..Contract::default()
         };
-        let verdict = judge(&contract, None, FailedBefore::NotApplicable, far());
+        let verdict = judge(&contract, None, FailedBefore::NotApplicable, None, far());
         assert!(verdict.fatal.is_empty());
         assert_eq!(verdict.unavailable.len(), 1);
     }
@@ -673,6 +805,7 @@ mod tests {
             &Contract::default(),
             None,
             FailedBefore::NotApplicable,
+            None,
             far()
         )
         .is_clean());
