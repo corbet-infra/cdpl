@@ -2361,6 +2361,40 @@ fn a_stale_journal_whose_target_is_below_the_floor_is_not_resumed() {
     );
 }
 
+#[test]
+fn a_hand_started_switch_unit_does_not_activate_a_journal_target_below_the_floor() {
+    let fixture = Fixture::new("dr-switch-floor", None);
+    let config = fixture.config(Some(10_000), None, false);
+    let log = logging_activation(&fixture, &config, None);
+    // The target is a real directory carrying its own receiver config (epoch 0), because the
+    // switch unit reads it the way a receiver does, from the closure itself.
+    let target = fixture.dir.join("closure-below-the-floor");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("nixdeploy-receiver.json"), closure_config(None)).unwrap();
+    let target = target.display().to_string();
+    set_floor(&config, 2);
+    // A stale journal in phase `switching` (a restored state directory, an old intent): only
+    // an operator starting the unit by hand can make it run, since the receiver asks the floor
+    // before it writes one.
+    seed_journal(&config, &target, OLD_PATH, Phase::Switching);
+
+    switch::run(&config).expect("the unit records that it did nothing");
+
+    assert!(
+        lines(&log).is_empty(),
+        "the switch unit activated a closure below the floor: {:?}",
+        lines(&log)
+    );
+    let end = journal(&config).unwrap();
+    assert_eq!(end.phase, Phase::Switched);
+    assert!(!end.switch_ran && !end.switch_ok);
+    assert!(
+        end.detail.as_deref().unwrap_or("").contains("floor"),
+        "{:?}",
+        end.detail
+    );
+}
+
 // ---- delta review: a lost or restored floor is loud ----
 
 #[test]

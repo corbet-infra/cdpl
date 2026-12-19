@@ -2429,7 +2429,11 @@ fn reconcile_floor(cfg: &ReceiverConfig, env: &dyn Env) -> Result<(), Outcome> {
 /// the calls to the activator so a new path cannot skip it). With no floor on the plane it costs
 /// one file read; with one, the closure's own epoch is read from its shipped config, and a
 /// closure whose epoch cannot be established is refused (fail closed).
-fn floor_permits(cfg: &ReceiverConfig, env: &dyn Env, closure: &str) -> Result<(), Outcome> {
+pub(crate) fn floor_permits(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    closure: &str,
+) -> Result<(), Outcome> {
     let floor = transition::load_floor(cfg).map_err(|detail| Outcome::Failed {
         stage: Stage::State,
         detail,

@@ -22,6 +22,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::activate::{self, ActivationError, RawCommandResult};
+use crate::outcome::Outcome;
 use crate::receive;
 use crate::transition::{self, Phase};
 
@@ -47,6 +48,23 @@ pub fn run(config_path: &Path) -> Result<(), String> {
                 other
             ))
         }
+    }
+
+    // The floor is asked here too. The receiver asks it before it writes the journal, so a
+    // journal below the floor is a stale or restored one that only an operator starting this
+    // unit by hand can make run: it records that nothing was activated, like any other
+    // activation that could not start.
+    if let Err(refusal) = receive::floor_permits(&cfg, &receive::RealEnv::new(), &journal.target) {
+        journal.switch_ran = false;
+        journal.switch_exit = None;
+        journal.switch_ok = false;
+        journal.observed_path = None;
+        journal.detail = Some(match refusal {
+            Outcome::Failed { detail, .. } => detail,
+            other => format!("{:?}", other),
+        });
+        journal.phase = Phase::Switched;
+        return transition::store(&cfg, &mut journal, now);
     }
 
     match activate::activate(&cfg.activation, &journal.target) {
