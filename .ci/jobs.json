@@ -2,36 +2,8 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "86e8f5835ac190bd0ef0fb334d626cee515fb596d52dcbb6e0a2dc34ecf71d4f",
+  "manifest_sha256": "ca1971311ddfff8bcee10d816d6ea12c19a3545631dfd779a354978d15ab4932",
   "jobs": {
-    "release": {
-      "job": "release",
-      "scheduler": "forgejo",
-      "checks": [
-        "release-build"
-      ],
-      "workflow": "release",
-      "command": [
-        "ccid:release-build"
-      ],
-      "runs_on": "linux",
-      "events": [
-        "manual"
-      ]
-    },
-    "release-promote": {
-      "job": "release-promote",
-      "scheduler": "forgejo",
-      "checks": [],
-      "workflow": "release",
-      "command": [
-        "ccid:release-promote"
-      ],
-      "runs_on": "linux",
-      "events": [
-        "manual"
-      ]
-    },
     "verify": {
       "job": "verify",
       "scheduler": "forgejo",

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# The files of a cdpl release, made by the release run (`ccid release build`; the tests ran on the commit):
+# The files of a cdpl release, made by the release run (`cidr release build`; the tests ran on the commit):
 #   nixdeploy-v<version>-x86_64-unknown-linux-musl   one static x86_64 Linux binary (musl, linked by the toolchain's own rust-lld)
 #   nixdeploy-publisher-v<version>.py                the publisher's queue worker (python3, standard library only)
 #   nixdeploy-publication-v<version>.sh              the build side's descriptor helpers (POSIX sh + jq), sourced by the builder
 #   fleet-wait-v<version>                            the wait tool (bash, git, curl, jq)
 # The version and the output directory come from the release run; promotion adds SHA256SUMS.
 set -euo pipefail
-: "${CCID_RELEASE_DIR:?run by ccid release build}"
-: "${CCID_RELEASE_VERSION:?run by ccid release build}"
+: "${CIDR_RELEASE_DIR:?run by cidr release build}"
+: "${CIDR_RELEASE_VERSION:?run by cidr release build}"
 target=x86_64-unknown-linux-musl
 root=$(git rev-parse --show-toplevel)
 work=$(mktemp -d)
@@ -28,14 +28,14 @@ export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$sysroot/lib/rustlib/$host
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C strip=symbols ${remap[*]}"
 cargo build --locked --release --target "$target"
 
-out="$CCID_RELEASE_DIR/nixdeploy-v${CCID_RELEASE_VERSION}-$target"
+out="$CIDR_RELEASE_DIR/nixdeploy-v${CIDR_RELEASE_VERSION}-$target"
 install -m 0755 "$CARGO_TARGET_DIR/$target/release/nixdeploy" "$out"
 # The release must be a static binary that runs anywhere and answers with the released version.
 kind=$(file -b "$out")
 grep -q 'static' <<< "$kind" || { echo "nixdeploy is not statically linked: $kind" >&2; exit 1; }
-[ "$(env -i "$out" --version)" = "nixdeploy $CCID_RELEASE_VERSION" ] || { echo "nixdeploy --version does not name $CCID_RELEASE_VERSION" >&2; exit 1; }
+[ "$(env -i "$out" --version)" = "nixdeploy $CIDR_RELEASE_VERSION" ] || { echo "nixdeploy --version does not name $CIDR_RELEASE_VERSION" >&2; exit 1; }
 if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in the binary" >&2; exit 1; fi
 
-install -m 0644 publisher/nixdeploy-publisher.py "$CCID_RELEASE_DIR/nixdeploy-publisher-v${CCID_RELEASE_VERSION}.py"
-install -m 0644 publisher/nixdeploy-publication.sh "$CCID_RELEASE_DIR/nixdeploy-publication-v${CCID_RELEASE_VERSION}.sh"
-install -m 0755 fleet-wait/fleet-wait "$CCID_RELEASE_DIR/fleet-wait-v${CCID_RELEASE_VERSION}"
+install -m 0644 publisher/nixdeploy-publisher.py "$CIDR_RELEASE_DIR/nixdeploy-publisher-v${CIDR_RELEASE_VERSION}.py"
+install -m 0644 publisher/nixdeploy-publication.sh "$CIDR_RELEASE_DIR/nixdeploy-publication-v${CIDR_RELEASE_VERSION}.sh"
+install -m 0755 fleet-wait/fleet-wait "$CIDR_RELEASE_DIR/fleet-wait-v${CIDR_RELEASE_VERSION}"
