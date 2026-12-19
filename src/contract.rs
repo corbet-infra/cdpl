@@ -158,6 +158,10 @@ fn default_settle_seconds() -> u64 {
     60
 }
 
+/// How long a unit must stay in `auto-restart` past its allowed restarts before that is called a
+/// second failure (see `judge_units`).
+const CONFIRM_SECOND_FAILURE: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// How often an `activating` unit is asked again while it settles.
 const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -569,12 +573,42 @@ fn judge_units(
         .collect();
     let before = before.or(Some(&first_look));
 
-    // Still to wait for: coming up, or within its allowance and waiting out a restart.
-    let waiting = |unit: &str, want: &ExpectedState, state: &Result<UnitState, String>| {
-        *want == ExpectedState::Active
-            && matches!(state, Ok(s) if s.coming_up()
-                || (s.crash_looping() && failures_of(unit, s, before) <= allowance(contract, unit)))
-    };
+    // Still to wait for: coming up, or within its allowance and waiting out a restart. systemd
+    // raises the restart counter when the restart job is scheduled and the unit stays in
+    // `auto-restart` for a moment after that, so a unit that is in `auto-restart` with exactly
+    // the allowed number of restarts may be a second failure or the instant before its allowed
+    // restart starts. It is waited on, and only fatal once it has stayed in that state.
+    let mut over_since: std::collections::BTreeMap<String, Instant> =
+        std::collections::BTreeMap::new();
+    let mut waiting =
+        |unit: &str,
+         want: &ExpectedState,
+         state: &Result<UnitState, String>,
+         over_since: &mut std::collections::BTreeMap<String, Instant>| {
+            let (true, Ok(s)) = (*want == ExpectedState::Active, state) else {
+                return false;
+            };
+            if s.coming_up() {
+                return true;
+            }
+            if !s.crash_looping() {
+                over_since.remove(unit);
+                return false;
+            }
+            let allowed = allowance(contract, unit);
+            if failures_of(unit, s, before) <= allowed {
+                over_since.remove(unit);
+                true
+            } else if restart_delta(unit, s, before) == allowed {
+                Instant::now()
+                    < *over_since
+                        .entry(unit.to_string())
+                        .or_insert_with(Instant::now)
+                        + CONFIRM_SECOND_FAILURE
+            } else {
+                false
+            }
+        };
 
     // Phase 1, the readiness window: one bound for all units.
     let settle_until =
@@ -582,11 +616,11 @@ fn judge_units(
     while Instant::now() < settle_until
         && states
             .iter()
-            .any(|(unit, want, state)| waiting(unit, want, state))
+            .any(|(unit, want, state)| waiting(unit, want, state, &mut over_since))
     {
         std::thread::sleep(SETTLE_POLL);
         for (unit, want, state) in &mut states {
-            if waiting(unit, want, state) {
+            if waiting(unit, want, state, &mut over_since) {
                 *state = ask(unit);
             }
         }

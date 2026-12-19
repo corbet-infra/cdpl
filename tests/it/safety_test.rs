@@ -2837,6 +2837,27 @@ fn a_second_failure_is_fatal_at_once() {
 }
 
 #[test]
+fn the_instant_between_the_counter_rising_and_the_allowed_restart_starting_is_not_a_second_failure()
+{
+    // systemd raises NRestarts when the restart job is scheduled; the unit is still in
+    // auto-restart for a moment, with the allowed count already reached
+    let (outcome, rollbacks) = crash_loop_world_with(
+        "dr-restart-instant",
+        0,
+        &[
+            ("activating", "auto-restart", 0),
+            ("activating", "auto-restart", 1),
+            ("active", "running", 1),
+        ],
+        10,
+        1,
+        with_readiness(),
+    );
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(rollbacks.is_empty());
+}
+
+#[test]
 fn a_unit_that_keeps_restarting_is_fatal_even_when_it_is_active_for_a_moment() {
     // active at the gate with two restarts since the activation: past the allowance of one
     let (outcome, _) = crash_loop_world_with(
