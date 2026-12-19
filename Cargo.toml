@@ -32,7 +32,7 @@ serde_json = "1"
 # Manifest signature verification (manifest.rs). The manifest names store paths this
 # receiver will go on to activate, so this is the one dependency the "verify BEFORE
 # trusting any path" rule in the README rests on.
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 
 # Decodes the base64 key/signature text nixdeploy.receiver.manifest.publicKey and the
 # detached manifest .sig carry -- the same "name:base64" text format `nix-store
