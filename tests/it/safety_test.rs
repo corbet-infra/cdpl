@@ -2709,6 +2709,45 @@ fn a_rising_restart_counter_during_the_stable_period_fails_the_gate() {
 }
 
 #[test]
+fn a_must_return_unit_that_has_restarted_since_the_switch_started_it_fails_the_gate() {
+    // The switch's own start resets the counter, so a must-return unit that is `active` with
+    // NRestarts > 0 has failed and been restarted since: it may have crashed between the switch
+    // and the gate, or run longer than the stable period before crashing.
+    let (outcome, rollbacks) = crash_loop_world(
+        "dr-must-return-restarted",
+        &[("active", "running", 2)],
+        10,
+        0,
+    );
+    let detail = failed_gate_detail(&outcome);
+    assert!(
+        detail.contains("worker.service") && detail.contains("restarted 2 time(s)"),
+        "{detail}"
+    );
+    assert!(!rollbacks.is_empty());
+}
+
+#[test]
+fn a_baseline_unit_with_an_old_restart_count_is_not_judged_by_it() {
+    // A baseline unit was not necessarily started by the switch: its counter may predate it.
+    let fixture = Fixture::new("dr-baseline-restarted", None);
+    let units = Units::new(&fixture);
+    let env = fixture.env(None);
+    let (config, rollbacks) = contract_world(
+        &fixture,
+        &env,
+        &units,
+        serde_json::json!({ "baseline": ["worker.service"] }),
+    );
+    scripted_state(&fixture, &env, &[("active", "running", 2)], 10, 0);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert!(matches!(outcome, Outcome::Converged { .. }), "{outcome:?}");
+    assert!(lines(&rollbacks).is_empty());
+}
+
+#[test]
 fn a_unit_that_stays_active_for_the_stable_period_passes() {
     let started = std::time::Instant::now();
     let (outcome, rollbacks) = crash_loop_world(

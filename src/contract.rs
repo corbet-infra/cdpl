@@ -549,6 +549,22 @@ fn judge_units(
                     ));
                 } else {
                     judge_state(verdict, unit, &state.active, *want);
+                    // A start by the switch resets the restart counter, so a must-return unit
+                    // that is up but has restarted since has failed after the switch started
+                    // it: it crashed between the switch and this gate, or ran longer than the
+                    // stable period before crashing. Not asked of other units: a baseline
+                    // unit may not have been started by the switch, and its counter may
+                    // predate it.
+                    if *want == ExpectedState::Active && state.running() {
+                        if let Some(restarts) = state.restarts.filter(|n| *n > 0) {
+                            if contract.must_return.iter().any(|u| u == unit) {
+                                verdict.fatal.push(format!(
+                                    "{} must be active and has restarted {} time(s) since the switch started it: it is crash-looping",
+                                    unit, restarts
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }
