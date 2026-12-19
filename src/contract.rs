@@ -580,35 +580,34 @@ fn judge_units(
     // restart starts. It is waited on, and only fatal once it has stayed in that state.
     let mut over_since: std::collections::BTreeMap<String, Instant> =
         std::collections::BTreeMap::new();
-    let mut waiting =
-        |unit: &str,
-         want: &ExpectedState,
-         state: &Result<UnitState, String>,
-         over_since: &mut std::collections::BTreeMap<String, Instant>| {
-            let (true, Ok(s)) = (*want == ExpectedState::Active, state) else {
-                return false;
-            };
-            if s.coming_up() {
-                return true;
-            }
-            if !s.crash_looping() {
-                over_since.remove(unit);
-                return false;
-            }
-            let allowed = allowance(contract, unit);
-            if failures_of(unit, s, before) <= allowed {
-                over_since.remove(unit);
-                true
-            } else if restart_delta(unit, s, before) == allowed {
-                Instant::now()
-                    < *over_since
-                        .entry(unit.to_string())
-                        .or_insert_with(Instant::now)
-                        + CONFIRM_SECOND_FAILURE
-            } else {
-                false
-            }
+    let waiting = |unit: &str,
+                   want: &ExpectedState,
+                   state: &Result<UnitState, String>,
+                   over_since: &mut std::collections::BTreeMap<String, Instant>| {
+        let (true, Ok(s)) = (*want == ExpectedState::Active, state) else {
+            return false;
         };
+        if s.coming_up() {
+            return true;
+        }
+        if !s.crash_looping() {
+            over_since.remove(unit);
+            return false;
+        }
+        let allowed = allowance(contract, unit);
+        if failures_of(unit, s, before) <= allowed {
+            over_since.remove(unit);
+            true
+        } else if restart_delta(unit, s, before) == allowed {
+            Instant::now()
+                < *over_since
+                    .entry(unit.to_string())
+                    .or_insert_with(Instant::now)
+                    + CONFIRM_SECOND_FAILURE
+        } else {
+            false
+        }
+    };
 
     // Phase 1, the readiness window: one bound for all units.
     let settle_until =
