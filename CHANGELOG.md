@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- contract: `auto-restart-queued` (the sub-state of a failed service whose restart waits behind other jobs, systemd 254 and later) is a crash loop like `auto-restart`: fatal at once, not waited on.
+- switch: the switch unit asks the floor (`floor_permits`) before it activates the journal's target, so a hand-started unit with a stale or restored journal cannot put a closure below the floor on the machine; it records that nothing ran and why.
+- contract: a `mustReturn` unit that is active but has restarted since the switch started it (NRestarts above zero at the gate) is fatal. Other units are not judged by their counter.
+
 ## 0.2.0
 
 - receiver: the whole gate has ONE declared deadline, `gateDeadlineSeconds` (default 600): the `healthGate` commands and the contract (state, readiness and failed-units probes, settle and stable waits) share it. A probe still running when it passes is killed with its process group and the gate FAILS with "timed out ... while <step>"; the journal keeps the same words. A deferred unit's start is bounded (30 s) and only ever a note. A hung probe can no longer hold the run, and its lock, forever.
