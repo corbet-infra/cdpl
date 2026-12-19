@@ -424,9 +424,13 @@ impl UnitState {
     }
 
     /// `activating` with the sub-state `auto-restart` is not a start in progress: it is a service
-    /// that failed and is waiting out its restart delay.
+    /// that failed and is waiting out its restart delay. Since systemd 254 the same failure
+    /// reads `auto-restart-queued` while its restart job waits behind other jobs.
     fn crash_looping(&self) -> bool {
-        self.sub.as_deref() == Some("auto-restart")
+        matches!(
+            self.sub.as_deref(),
+            Some("auto-restart" | "auto-restart-queued")
+        )
     }
 
     fn coming_up(&self) -> bool {
@@ -441,8 +445,8 @@ fn ask_until(command: &str, unit: &str, deadline: std::time::Instant) -> Result<
 
 /// Judges the state of every unit the contract names: wait (bounded) for units that are still
 /// coming up, then require every unit that must run to STAY running, without restarting, for the
-/// stable period; a unit in `auto-restart` or whose restart counter rises is crash-looping and
-/// fails, however briefly it looked active.
+/// stable period; a unit in `auto-restart` (or `auto-restart-queued`) or whose restart counter
+/// rises is crash-looping and fails, however briefly it looked active.
 fn judge_units(
     contract: &Contract,
     command: &str,

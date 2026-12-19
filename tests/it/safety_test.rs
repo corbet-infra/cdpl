@@ -2619,6 +2619,29 @@ fn a_unit_in_auto_restart_is_crash_looping_and_is_not_waited_for() {
 }
 
 #[test]
+fn a_unit_in_auto_restart_queued_is_crash_looping_and_is_not_waited_for() {
+    // systemd 254 and later: a service that failed and whose restart job is queued behind other
+    // jobs reports `activating` with the sub-state `auto-restart-queued`, not `auto-restart`.
+    let started = std::time::Instant::now();
+    let (outcome, rollbacks) = crash_loop_world(
+        "dr-auto-restart-queued",
+        &[("activating", "auto-restart-queued", 3)],
+        30,
+        0,
+    );
+    let detail = failed_gate_detail(&outcome);
+    assert!(
+        detail.contains("worker.service") && detail.contains("restarting"),
+        "{detail}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "no settle wait for a failure in progress"
+    );
+    assert!(!rollbacks.is_empty());
+}
+
+#[test]
 fn a_unit_that_flickers_active_between_restarts_does_not_pass() {
     // first glance: active; then it falls over again inside the stable period
     let (outcome, _) = crash_loop_world(
