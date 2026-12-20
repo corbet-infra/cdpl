@@ -26,6 +26,10 @@ for src in "$cargo_home"/registry/src/*/ "$cargo_home"/git/checkouts/; do
 done
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$sysroot/lib/rustlib/$host/bin/rust-lld"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C strip=symbols ${remap[*]}"
+# ring compiles C for the musl target: the host C compiler does (the release run passes no CC_* and the runner need not
+# carry a musl cross compiler); its objects name no build path either.
+export CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-cc}"
+export CFLAGS_x86_64_unknown_linux_musl="-ffile-prefix-map=$work=/src -ffile-prefix-map=${cargo_home}=/cargo"
 cargo build --locked --release --target "$target"
 
 out="$CIDR_RELEASE_DIR/nixdeploy-v${CIDR_RELEASE_VERSION}-$target"
